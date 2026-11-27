@@ -1,0 +1,128 @@
+import json
+import sys
+from pathlib import Path
+
+from scripts import nlm_course_polish
+from scripts.course_polish import WorkflowError, run_course
+from tests.test_workflow import COURSE, FakeMCP, FakeStudio, PROBLEM, UNIT, URL, analysis_plan
+
+
+def locate(monkeypatch, capsys, root, url):
+    monkeypatch.setattr(sys, 'argv', ['nlm_course_polish', 'locate', url, '--work-root', str(root)])
+    assert nlm_course_polish.main() == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_course_workspace_separates_similar_keys_and_hosts(monkeypatch, capsys, tmp_path):
+    a = locate(monkeypatch, capsys, tmp_path, 'https://studio.uat.firacademy.com/course/course-v1:A_B+C+D')
+    b = locate(monkeypatch, capsys, tmp_path, 'https://studio.uat.firacademy.com/course/course-v1:A+B_C+D')
+    c = locate(monkeypatch, capsys, tmp_path, 'https://studio.uat.other.firacademy.com/course/course-v1:A_B+C+D')
+    assert len({a['work_dir'], b['work_dir'], c['work_dir']}) == 3
+
+
+def test_legacy_workspace_with_matching_identity_remains_available(monkeypatch, capsys, tmp_path):
+    legacy = tmp_path / 'course-polish' / 'uat' / 'course-v1_FIRAx_101_20261101'
+    legacy.mkdir(parents=True)
+    identity = {'course_id': COURSE, 'tenant': 'uat', 'studio_base': 'https://studio.uat.firacademy.com',
+                'lms_base': 'https://courses.uat.firacademy.com'}
+    (legacy / 'analysis-input.json').write_text(json.dumps({'identity': identity}), encoding='utf-8')
+    (legacy / 'actions.json').write_text('{"saved": {}}', encoding='utf-8')
+    result = locate(monkeypatch, capsys, tmp_path, URL)
+    assert Path(result['work_dir']) == legacy
+    assert (legacy / 'actions.json').is_file()
+
+
+def test_http_is_rejected_before_credentials_can_be_used(monkeypatch, capsys, tmp_path):
+    def cannot_authenticate(*args, **kwargs):
+        raise AssertionError('authentication attempted over HTTP')
+    monkeypatch.setattr(nlm_course_polish, 'StudioClient', cannot_authenticate)
+    monkeypatch.setattr(sys, 'argv', ['nlm_course_polish', 'run', URL.replace('https:', 'http:'), '--work-root', str(tmp_path)])
+    assert nlm_course_polish.main() == 1
+    assert json.loads(capsys.readouterr().out)['error'] == 'invalid_course'
+
+
+def test_empty_or_incomplete_teaching_content_stops_before_writes(tmp_path):
+    class MissingLecture(FakeMCP):
+        def get_runtime_course_content(self, tenant, course_id):
+            data = super().get_runtime_course_content(tenant, course_id)
+            data['chapters'][0]['sections'][0]['verticals'][0]['blocks'] = [
+                {'name': '本节要点', 'text': 'only the summary'}
+            ]
+            return data
+    studio = FakeStudio()
+    result = run_course(URL, mcp=MissingLecture(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert result['status'] == 'failed'
+    assert result['error'] == 'source_mismatch'
+    assert not studio.created
+
+
+def test_single_question_read_error_enters_question_decision_branch(tmp_path):
+    class UnreadableQuestion(FakeStudio):
+        def get_block(self, locator):
+            if locator == PROBLEM:
+                raise WorkflowError('studio_error', 'Studio 返回 HTTP 404。')
+            return super().get_block(locator)
+    studio = UnreadableQuestion()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert result['status'] == 'needs_question_decision'
+    assert result['incomplete'] == [PROBLEM]
+    assert result['incomplete_reasons'][PROBLEM]['error'] == 'studio_error'
+    assert '404' in result['incomplete_reasons'][PROBLEM]['reason']
+    assert not studio.created
+
+
+def test_existing_unit_is_sorted_and_published_without_new_interaction(tmp_path):
+    from tests.test_workflow import LESSON, SUMMARY, DISCUSSION
+    studio = FakeStudio()
+    def no_new_interaction(analysis):
+        plan = analysis_plan(analysis)
+        plan['interactions'] = []
+        return plan
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=no_new_interaction, work_root=tmp_path)
+    assert [n['id'] for n in studio.find(UNIT)['child_info']['children']] == [LESSON, DISCUSSION, SUMMARY]
+    assert studio.published[UNIT]['published'] is True
+    assert not studio.created
+    assert result['summaries'][0]['status'] == 'complete'
+
+
+def test_course_workspace_is_distinct_for_case_sensitive_course_keys(monkeypatch, capsys, tmp_path):
+    upper = locate(monkeypatch, capsys, tmp_path, 'https://studio.uat.firacademy.com/course/course-v1:ORG+COURSE+RUN')
+    lower = locate(monkeypatch, capsys, tmp_path, 'https://studio.uat.firacademy.com/course/course-v1:org+COURSE+RUN')
+    assert Path(upper['work_dir']).resolve() != Path(lower['work_dir']).resolve()
+
+
+def test_previous_interaction_plan_resumes_after_question_settings_are_added(monkeypatch, tmp_path):
+    import scripts.course_polish as workflow
+    original = workflow._question_records
+    def legacy_records(block, locator, parent):
+        questions = original(block, locator, parent)
+        for question in questions:
+            question.pop('source_settings', None)
+        return questions
+    studio = FakeStudio()
+    saved = None
+    def first_plan(analysis):
+        nonlocal saved
+        saved = analysis_plan(analysis)
+        return saved
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, '_question_records', legacy_records)
+        first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=first_plan, work_root=tmp_path)
+    second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=lambda analysis: saved, work_root=tmp_path)
+    assert first['components'][0]['status'] == second['components'][0]['status'] == 'complete'
+    assert len(studio.created) == 1
+
+
+def test_concise_outline_still_requires_complete_children(tmp_path):
+    class IncompleteOutline(FakeStudio):
+        def get_course_structure(self, course_id):
+            tree = super().get_course_structure(course_id)
+            unit = tree['child_info']['children'][0]['child_info']['children'][0]['child_info']['children'][0]
+            unit.pop('child_info')
+            unit['has_children'] = True
+            return tree
+    studio = IncompleteOutline()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert result['status'] == 'failed'
+    assert result['error'] == 'structure_incomplete'
+    assert not studio.created
