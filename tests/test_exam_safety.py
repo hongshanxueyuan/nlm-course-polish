@@ -56,6 +56,24 @@ def test_empty_or_incomplete_teaching_content_stops_before_writes(tmp_path):
     assert not studio.created
 
 
+def test_duplicate_runtime_text_cannot_stand_in_for_missing_lecture(tmp_path):
+    class DuplicateSummary(FakeMCP):
+        def get_runtime_course_content(self, tenant, course_id):
+            data = super().get_runtime_course_content(tenant, course_id)
+            data['chapters'][0]['sections'][0]['verticals'][0]['blocks'] = [
+                {'name': 'lecture', 'text': 'Review evidence.'},
+                {'name': 'summary', 'text': 'Review evidence.'},
+            ]
+            return data
+
+    studio = FakeStudio()
+    result = run_course(URL, mcp=DuplicateSummary(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert result['status'] == 'failed'
+    assert result['error'] == 'source_mismatch'
+    assert not studio.created
+    assert not studio.published
+
+
 def test_single_question_read_error_enters_question_decision_branch(tmp_path):
     class UnreadableQuestion(FakeStudio):
         def get_block(self, locator):
