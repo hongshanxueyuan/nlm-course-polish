@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -7,6 +8,8 @@ import re
 import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -252,7 +255,40 @@ def _question_records(block: dict[str, Any], locator: str, parent: str) -> list[
     return records
 
 
-def _collect(identity: dict[str, str], mcp: Any, studio: Any) -> dict[str, Any]:
+def _fingerprint(stable: dict[str, Any], records: dict[str, Any], uncertain: set[str]) -> str:
+    index = stable["studio"]
+    owned = {record.get("locator") for record in records.values()
+             if isinstance(record, dict) and record.get("status") in {"created", "configured"}
+             and isinstance(record.get("locator"), str)} | uncertain
+    structure = {}
+    for locator, node in index.items():
+        if locator in owned:
+            continue
+        children = [child for child in node["children"] if child not in owned]
+        summaries = [child for child in children if index[child]["name"].strip() == "本节要点"]
+        if len(summaries) == 1:
+            children = [child for child in children if child != summaries[0]] + summaries
+        structure[locator] = {key: node[key] for key in ("id", "parent", "category", "name")}
+        structure[locator]["children"] = children
+    runtime = copy.deepcopy(stable["runtime"])
+    for chapter in runtime["chapters"]:
+        for section in chapter["sections"]:
+            for vertical in section["verticals"]:
+                vertical["blocks"] = sorted(vertical["blocks"], key=lambda block: json.dumps(block, ensure_ascii=False, sort_keys=True))
+    inventory = []
+    for item in stable["inventory"]:
+        if item["id"] not in owned:
+            saved = item["saved"]
+            inventory.append({"id": item["id"], "data": saved.get("data"), "metadata": saved.get("metadata")})
+    questions = [{key: value for key, value in question.items() if key != "source_reconciliation"}
+                 for question in stable["questions"]]
+    data = {"identity": stable["identity"], "studio": structure, "runtime": runtime,
+            "questions": questions, "incomplete": stable["incomplete"], "inventory": inventory}
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _collect(identity: dict[str, str], mcp: Any, studio: Any, records: dict[str, Any],
+             previous_plan: Any, records_path: Path) -> dict[str, Any]:
     course_id, tenant = identity["course_id"], identity["tenant"]
     tree = studio.get_course_structure(course_id)
     index = _index_tree(tree, course_id)
@@ -300,15 +336,24 @@ def _collect(identity: dict[str, str], mcp: Any, studio: Any) -> dict[str, Any]:
                     questions.append(question)
             except ValueError:
                 incomplete.append(child)
+    uncertain = _adopt_completed_creations(index, studio, records, previous_plan, records_path)
     inventory = []
+    owned = {record.get("locator") for record in records.values()
+             if isinstance(record, dict) and isinstance(record.get("locator"), str)} | uncertain
     for block in index.values():
         if block["category"] not in INVENTORY_TYPES:
             continue
         if block["id"] not in training_descendants:
-            inventory.append({**block, "saved": studio.get_block(block["id"])})
+            try:
+                saved = studio.get_block(block["id"])
+            except WorkflowError as exc:
+                if block["id"] not in owned:
+                    raise
+                saved = {"unconfirmed": True, "error": exc.code}
+            inventory.append({**block, "saved": saved})
     stable = {"identity": identity, "studio": index, "runtime": runtime, "source": source,
               "questions": questions, "incomplete": incomplete, "training": training, "inventory": inventory}
-    fingerprint = hashlib.sha256(json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    fingerprint = _fingerprint(stable, records, uncertain)
     return {**stable, "source_fingerprint": fingerprint}
 
 
@@ -333,18 +378,36 @@ def _plan(analysis: dict[str, Any], plan: Any, skip_exam: bool) -> tuple[list[di
         raise WorkflowError("invalid_plan", "教学方案缺少互动列表。")
     ids = set()
     for interaction in interactions:
-        if not isinstance(interaction, dict) or interaction.get("type") != "voting":
-            raise WorkflowError("invalid_plan", "当前切片只支持明确的投票互动。")
+        if not isinstance(interaction, dict) or interaction.get("type") not in {"voting", "survey", "discussion", "word_cloud", "debate"}:
+            raise WorkflowError("invalid_plan", "互动类型不受支持。")
         item_id = interaction.get("id")
         if not isinstance(item_id, str) or not item_id or item_id in ids:
             raise WorkflowError("invalid_plan", "互动标识缺失或重复。")
         ids.add(item_id)
         answers = interaction.get("answers")
-        low, high = interaction.get("min_selections"), interaction.get("max_selections")
-        if (not all(isinstance(interaction.get(k), str) and interaction[k].strip() for k in ("title", "question", "section", "vertical", "basis"))
-                or not isinstance(answers, list) or len(answers) < 2 or any(not isinstance(a, str) or not a.strip() for a in answers)
-                or type(low) is not int or type(high) is not int or not 1 <= low <= high <= len(answers)):
-            raise WorkflowError("invalid_plan", "投票文案、选项或选择范围不完整。")
+        common = all(isinstance(interaction.get(k), str) and interaction[k].strip() for k in ("title", "section", "vertical", "basis"))
+        valid_answers = isinstance(answers, list) and len(answers) >= 2 and all(isinstance(a, str) and a.strip() for a in answers)
+        if interaction["type"] == "voting":
+            low, high = interaction.get("min_selections"), interaction.get("max_selections")
+            valid = (isinstance(interaction.get("question"), str) and interaction["question"].strip()
+                     and valid_answers and type(low) is int and type(high) is int and 1 <= low <= high <= len(answers))
+        elif interaction["type"] == "survey":
+            questions = interaction.get("questions")
+            valid = (isinstance(interaction.get("prompt"), str) and interaction["prompt"].strip()
+                     and valid_answers and len(answers) in {3, 5} and isinstance(questions, list) and bool(questions)
+                     and all(isinstance(q, str) and q.strip() for q in questions))
+        elif interaction["type"] == "discussion":
+            valid = isinstance(interaction.get("question"), str) and bool(interaction["question"].strip())
+        elif interaction["type"] == "word_cloud":
+            inputs = interaction.get("num_inputs")
+            valid = (isinstance(interaction.get("instructions"), str) and bool(interaction["instructions"].strip())
+                     and type(inputs) is int and 1 <= inputs <= 3)
+        else:
+            valid = all(isinstance(interaction.get(k), str) and interaction[k].strip()
+                        for k in ("scenario", "boundary", "positive_title", "positive_description",
+                                  "negative_title", "negative_description"))
+        if not common or not valid:
+            raise WorkflowError("invalid_plan", "互动文案、题项、选项或范围不完整。")
     if skip_exam:
         return interactions, {"selected": [], "excluded": [], "skipped": True,
                               "reason": "原题未读全" if analysis["incomplete"] else "课程没有原题",
@@ -393,9 +456,173 @@ def _poll_matches(block: Any, expected: dict[str, Any]) -> bool:
             and [a.get("label") for a in answers] == [a["label"] for a in expected["answers"]])
 
 
+def _survey_fields(item: dict[str, Any]) -> dict[str, Any]:
+    title, prompt = item["title"], item["prompt"]
+    display_name = title if title == prompt else f"{title}：{prompt}"
+    return {"display_name": display_name,
+            "questions": [{"key": str(i), "label": q, "img": "", "img_alt": ""} for i, q in enumerate(item["questions"])],
+            "answers": [{"key": str(i), "label": a} for i, a in enumerate(item["answers"])],
+            "feedback": item.get("feedback", ""), "max_submissions": "1", "private_results": False}
+
+
+def _survey_matches(block: Any, expected: dict[str, Any]) -> bool:
+    metadata = block.get("metadata") if isinstance(block, dict) else None
+    if not isinstance(metadata, dict) or metadata.get("display_name") != expected["display_name"]:
+        return False
+    for key in ("questions", "answers"):
+        actual = metadata.get(key)
+        if not isinstance(actual, list) or any(not isinstance(a, dict) for a in actual):
+            return False
+        if [a.get("label") for a in actual] != [a["label"] for a in expected[key]]:
+            return False
+    return not expected.get("feedback") or metadata.get("feedback") == expected["feedback"]
+
+
+def _discussion_fields(item: dict[str, Any]) -> dict[str, Any]:
+    title, question = item["title"], item["question"]
+    values = {"display_name": title if title == question else f"{title}：{question}"}
+    for key in ("discussion_category", "discussion_target"):
+        if item.get(key):
+            values[key] = item[key]
+    return {"values": values, "defaults": []}
+
+
+def _discussion_matches(block: Any, expected: dict[str, Any]) -> bool:
+    metadata = block.get("metadata") if isinstance(block, dict) else None
+    return isinstance(metadata, dict) and all(metadata.get(k) == v for k, v in expected["values"].items())
+
+
+def _word_cloud_fields(item: dict[str, Any]) -> dict[str, Any]:
+    return {"display_name": item["title"], "instructions": item["instructions"],
+            "num_inputs": item["num_inputs"], "num_top_words": 250, "display_student_percents": True}
+
+
+def _word_cloud_matches(block: Any, expected: dict[str, Any]) -> bool:
+    metadata = block.get("metadata") if isinstance(block, dict) else None
+    return isinstance(metadata, dict) and all(metadata.get(k) == v for k, v in expected.items())
+
+
+class _VisibleText(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def _visible_text(value: str) -> str:
+    parser = _VisibleText()
+    parser.feed(value)
+    return " ".join(" ".join(parser.parts).split())
+
+
+def _debate_fields(item: dict[str, Any]) -> dict[str, Any]:
+    return {"display_name": item["title"],
+            "debate_title": f"<p>{escape(item['scenario'])}</p><p>{escape(item['boundary'])}</p>",
+            "positive_title": item["positive_title"], "positive_description": item["positive_description"],
+            "negative_title": item["negative_title"], "negative_description": item["negative_description"],
+            "start_time": "2026-03-01T00:00:00.000Z", "end_time": "2050-01-01T00:00:00.000Z"}
+
+
+def _debate_matches(block: Any, expected: dict[str, Any]) -> bool:
+    metadata = block.get("metadata") if isinstance(block, dict) else None
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("debate_title"), str):
+        return False
+    if _visible_text(metadata["debate_title"]) != _visible_text(expected["debate_title"]):
+        return False
+    return all(metadata.get(k) == expected[k] for k in ("display_name", "positive_title", "positive_description",
+                                                       "negative_title", "negative_description"))
+
+
 def _record(path: Path, records: dict[str, Any], key: str, value: dict[str, Any]) -> None:
     records[key] = value
     _atomic_json(path, records)
+
+
+def _interaction_spec(item: dict[str, Any]) -> tuple[str, dict[str, Any], Any]:
+    kind = item["type"]
+    category = {"voting": "poll", "survey": "survey", "discussion": "discussion", "word_cloud": "word_cloud", "debate": "debate"}[kind]
+    expected = {"voting": _poll_fields, "survey": _survey_fields, "discussion": _discussion_fields,
+                "word_cloud": _word_cloud_fields, "debate": _debate_fields}[kind](item)
+    matches = {"voting": _poll_matches, "survey": _survey_matches, "discussion": _discussion_matches,
+               "word_cloud": _word_cloud_matches, "debate": _debate_matches}[kind]
+    return category, expected, matches
+
+
+def _validate_resume(interactions: list[dict[str, Any]], previous_plan: Any, records: dict[str, Any]) -> None:
+    old = previous_plan.get("analysis") if isinstance(previous_plan, dict) else None
+    previous_items = old.get("interactions") if isinstance(old, dict) else None
+    if isinstance(previous_items, list):
+        active = {item.get("id") for item in previous_items if isinstance(item, dict)
+                  and isinstance(records.get(item.get("id")), dict)
+                  and records[item["id"]].get("status") in {"creating", "created", "configured"}}
+        if not active.issubset({item["id"] for item in interactions}):
+            raise WorkflowError("invalid_plan", "续跑方案缺少已有操作的互动标识，不能安全创建新互动。")
+    signatures = set()
+    for item in interactions:
+        kind = item["type"]
+        keys = {"voting": ("question", "answers", "min_selections", "max_selections"),
+                "survey": ("prompt", "questions", "answers"), "discussion": ("question",),
+                "word_cloud": ("instructions", "num_inputs"),
+                "debate": ("scenario", "boundary", "positive_title", "positive_description", "negative_title", "negative_description")}[kind]
+        signature = json.dumps({"vertical": item["vertical"], "type": kind, "content": {key: item[key] for key in keys}},
+                               ensure_ascii=False, sort_keys=True)
+        if signature in signatures:
+            raise WorkflowError("invalid_plan", "同一单元中的互动方案重复。")
+        signatures.add(signature)
+
+
+def _new_children(index: dict[str, Any], unit: dict[str, Any], before: list[str],
+                  records: dict[str, Any]) -> list[str] | None:
+    current = unit["children"]
+    old_now = [child for child in current if child in before]
+    if len(before) != len(set(before)) or set(old_now) != set(before):
+        return None
+    summaries = [child for child in before if child in index and index[child]["name"].strip() == "本节要点"]
+    if len(summaries) == 1:
+        old_now = [child for child in old_now if child != summaries[0]]
+        original = [child for child in before if child != summaries[0]]
+    else:
+        original = before
+    if old_now != original:
+        return None
+    owned = {record.get("locator") for record in records.values()
+             if isinstance(record, dict) and record.get("vertical") == unit["id"]
+             and record.get("status") in {"created", "configured"}}
+    return [child for child in current if child not in before and child not in owned]
+
+
+def _adopt_completed_creations(index: dict[str, Any], studio: Any, records: dict[str, Any],
+                              previous_plan: Any, path: Path) -> set[str]:
+    uncertain: set[str] = set()
+    plan = previous_plan.get("analysis") if isinstance(previous_plan, dict) else None
+    items = plan.get("interactions") if isinstance(plan, dict) else None
+    if not isinstance(items, list):
+        return uncertain
+    items_by_id = {item.get("id"): item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    for item_id, record in list(records.items()):
+        item = items_by_id.get(item_id)
+        if not isinstance(record, dict) or record.get("status") != "creating" or not isinstance(item, dict):
+            continue
+        unit = index.get(record.get("vertical"))
+        before = record.get("before")
+        if not unit or not isinstance(before, list) or item.get("vertical") != unit["id"]:
+            continue
+        try:
+            category, expected, matches = _interaction_spec(item)
+            signature = hashlib.sha256(json.dumps({"unit": unit["id"], "fields": expected}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+            added = _new_children(index, unit, before, records)
+            if (record.get("signature") == signature and added is not None
+                    and len(added) == 1 and index[added[0]]["category"] == category):
+                candidate = added[0]
+                uncertain.add(candidate)
+                if matches(studio.get_block(candidate), expected):
+                    _record(path, records, item_id, {**record, "status": "created", "locator": candidate})
+                    uncertain.discard(candidate)
+        except (KeyError, TypeError, WorkflowError):
+            continue
+    return uncertain
 
 
 def _analysis_input(analysis: dict[str, Any]) -> dict[str, Any]:
@@ -407,8 +634,8 @@ def _analysis_input(analysis: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _apply_poll(identity: dict[str, str], studio: Any, item: dict[str, Any],
-                path: Path, records: dict[str, Any]) -> dict[str, Any]:
+def _apply_interaction(identity: dict[str, str], studio: Any, item: dict[str, Any],
+                       path: Path, records: dict[str, Any]) -> dict[str, Any]:
     course_id = identity["course_id"]
     index = _index_tree(studio.get_course_structure(course_id), course_id)
     unit = index.get(item["vertical"])
@@ -416,21 +643,20 @@ def _apply_poll(identity: dict[str, str], studio: Any, item: dict[str, Any],
     matches = [n for n in index.values() if n["category"] == "vertical" and n["parent"] == item["section"] and n["name"].strip() == "赋能内容"]
     if not unit or not section or section["category"] != "sequential" or unit["parent"] != section["id"] or len(matches) != 1 or matches[0]["id"] != unit["id"]:
         return {"id": item["id"], "status": "skipped", "reason": "目标赋能内容单元无法唯一定位"}
-    expected = _poll_fields(item)
+    category, expected, matches_content = _interaction_spec(item)
     signature = hashlib.sha256(json.dumps({"unit": unit["id"], "fields": expected}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     old = records.get(item["id"])
     if old and old.get("signature") != signature:
         return {"id": item["id"], "vertical": unit["id"], "status": "unconfirmed", "reason": "互动方案与已有操作记录不一致"}
     locator = old.get("locator") if isinstance(old, dict) else None
     if old and not locator:
-        if old.get("status") == "rejected" and old.get("before") == unit["children"]:
+        if old.get("status") == "rejected" and isinstance(old.get("before"), list) and _new_children(index, unit, old["before"], records) == []:
             old = None
         elif old.get("status") == "creating" and isinstance(old.get("before"), list):
             before = old["before"]
-            current = unit["children"]
-            added = [c for c in current if c not in before]
-            if ([c for c in current if c in before] == before and len(added) == 1
-                    and index[added[0]]["category"] == "poll" and _poll_matches(studio.get_block(added[0]), expected)):
+            added = _new_children(index, unit, before, records)
+            if (added is not None and len(added) == 1
+                    and index[added[0]]["category"] == category and matches_content(studio.get_block(added[0]), expected)):
                 locator = added[0]
                 _record(path, records, item["id"], {**old, "status": "created", "locator": locator})
             else:
@@ -442,40 +668,44 @@ def _apply_poll(identity: dict[str, str], studio: Any, item: dict[str, Any],
         checkpoint = {"status": "creating", "signature": signature, "vertical": unit["id"], "before": before}
         _record(path, records, item["id"], checkpoint)
         try:
-            locator = studio.create_block(unit["id"], "poll")
+            locator = studio.create_block(unit["id"], category)
         except Exception as exc:
             if isinstance(exc, WorkflowError) and exc.code in {"authentication", "permission"}:
                 checkpoint["status"] = "rejected"
                 _record(path, records, item["id"], checkpoint)
                 return {"id": item["id"], "vertical": unit["id"], "status": "failed", "error": exc.code, "reason": exc.message}
             current = _index_tree(studio.get_course_structure(course_id), course_id)
-            children = current[unit["id"]]["children"]
-            added = [c for c in children if c not in before]
-            if ([c for c in children if c in before] == before and len(added) == 1
-                    and current[added[0]]["category"] == "poll" and _poll_matches(studio.get_block(added[0]), expected)):
+            added = _new_children(current, current[unit["id"]], before, records)
+            if (added is not None and len(added) == 1
+                    and current[added[0]]["category"] == category and matches_content(studio.get_block(added[0]), expected)):
                 locator = added[0]
             else:
                 return {"id": item["id"], "vertical": unit["id"], "status": "unconfirmed", "reason": "创建结果不确定，已回读且未重复创建"}
         checkpoint.update({"status": "created", "locator": locator})
         _record(path, records, item["id"], checkpoint)
     current = _index_tree(studio.get_course_structure(course_id), course_id)
-    if locator not in current or current[locator]["parent"] != unit["id"] or current[locator]["category"] != "poll":
+    if locator not in current or current[locator]["parent"] != unit["id"] or current[locator]["category"] != category:
         return {"id": item["id"], "vertical": unit["id"], "status": "unconfirmed", "reason": "已记录组件不在预期单元中"}
     try:
-        if not _poll_matches(studio.get_block(locator), expected):
-            studio.configure_poll(unit["id"], locator, expected)
+        saved_matches = matches_content(studio.get_block(locator), expected)
+        if old and old.get("status") == "configured" and not saved_matches:
+            return {"id": item["id"], "vertical": unit["id"], "locator": locator,
+                    "status": "unconfirmed", "reason": "已完成组件的内容已变化"}
+        if not saved_matches:
+            getattr(studio, "configure_" + category)(unit["id"], locator, expected)
     except Exception as exc:
-        if not _poll_matches(studio.get_block(locator), expected):
-            result = {"id": item["id"], "vertical": unit["id"], "locator": locator, "status": "failed", "reason": "投票配置未确认"}
+        if not matches_content(studio.get_block(locator), expected):
+            result = {"id": item["id"], "vertical": unit["id"], "locator": locator, "status": "failed", "reason": "互动配置未确认"}
             if isinstance(exc, WorkflowError):
                 result.update({"error": exc.code, "reason": exc.message})
             return result
-    if not _poll_matches(studio.get_block(locator), expected):
-        return {"id": item["id"], "vertical": unit["id"], "locator": locator, "status": "failed", "reason": "投票保存内容与方案不一致"}
+    if not matches_content(studio.get_block(locator), expected):
+        return {"id": item["id"], "vertical": unit["id"], "locator": locator, "status": "failed", "reason": "互动保存内容与方案不一致"}
     current = _index_tree(studio.get_course_structure(course_id), course_id)
     children = current[unit["id"]]["children"]
     summaries = [c for c in children if current[c]["name"].strip() == "本节要点"]
     summary_status = "skipped"
+    summary_reason = "未找到本节要点" if not summaries else "本节要点不唯一"
     if len(summaries) == 1:
         summary = summaries[0]
         order = [c for c in children if c != summary] + [summary]
@@ -486,9 +716,11 @@ def _apply_poll(identity: dict[str, str], studio: Any, item: dict[str, Any],
                 pass
         after = _index_tree(studio.get_course_structure(course_id), course_id)
         summary_status = "complete" if after[unit["id"]]["children"] == order else "unconfirmed"
+        summary_reason = "" if summary_status == "complete" else "本节要点顺序未能确认"
     _record(path, records, item["id"], {"status": "configured", "signature": signature,
                                         "vertical": unit["id"], "locator": locator})
-    return {"id": item["id"], "locator": locator, "vertical": unit["id"], "status": "complete", "summary": summary_status}
+    return {"id": item["id"], "locator": locator, "vertical": unit["id"], "status": "complete",
+            "summary": summary_status, "summary_reason": summary_reason}
 
 
 def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_root: Path,
@@ -499,11 +731,16 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         identity = course_identity(course_url)
         directory = _course_dir(Path(work_root), identity)
         directory.mkdir(parents=True, exist_ok=True)
+        actions_path = directory / "actions.json"
+        actions = _load_json(actions_path, {})
+        previous_plan = _load_json(directory / "plan.json", {})
         gate_path = directory / "question-gate.json"
         gate = _load_json(gate_path, {})
         if gate.get("waiting_until") and now() < datetime.fromisoformat(gate["waiting_until"]):
             return {"status": "waiting_for_refresh", "retry_at": gate["waiting_until"], "message": QUESTION_MESSAGE}
-        analysis = _collect(identity, mcp, studio)
+        if not isinstance(actions, dict) or actions and not isinstance(previous_plan.get("analysis") if isinstance(previous_plan, dict) else None, dict):
+            raise WorkflowError("invalid_checkpoint", "已有操作记录缺少对应的已保存方案，无法安全续跑。")
+        analysis = _collect(identity, mcp, studio, actions, previous_plan, actions_path)
         incomplete = bool(analysis["incomplete"])
         no_questions = not analysis["questions"] and not incomplete
         skip_exam = incomplete or no_questions
@@ -532,20 +769,55 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         if proposed is None:
             return {"status": "analysis_required", "work_dir": str(directory), "message": "课程资料已核对，等待教学分析方案。"}
         interactions, exam = _plan(analysis, proposed, skip_exam)
+        _validate_resume(interactions, previous_plan, actions)
         _atomic_json(directory / "plan.json", {"analysis": proposed, "exam": exam})
-        actions_path = directory / "actions.json"
-        actions = _load_json(actions_path, {})
-        components = [_apply_poll(identity, studio, item, actions_path, actions) for item in interactions]
+
+        def apply(item: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return _apply_interaction(identity, studio, item, actions_path, actions)
+            except Exception as exc:
+                record = actions.get(item["id"])
+                status = "unconfirmed" if isinstance(record, dict) and record.get("status") in {"creating", "created", "configured"} else "failed"
+                result = {"id": item["id"], "vertical": item["vertical"], "status": status,
+                          "reason": "互动处理或回读失败"}
+                if isinstance(exc, WorkflowError):
+                    result.update({"error": exc.code, "reason": exc.message})
+                return result
+
+        components = [apply(item) for item in interactions]
+        for index, component in enumerate(components):
+            if component["status"] == "failed" or component.get("summary") == "unconfirmed":
+                components[index] = apply(interactions[index])
         publications = []
         for vertical in dict.fromkeys(x.get("vertical") for x in components if x.get("vertical")):
             try:
-                studio.publish_vertical(vertical)
-            except Exception:
-                pass
-            current = _index_tree(studio.get_course_publication_structure(identity["course_id"]), identity["course_id"])
-            state = current.get(vertical, {})
-            status = "complete" if state.get("published") is True and state.get("has_changes") is False else "unconfirmed"
-            publications.append({"vertical": vertical, "status": status})
+                tree = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
+                targets = [item for item in interactions if item["vertical"] == vertical]
+                unit = tree.get(vertical)
+                if not unit or unit["category"] != "vertical" or any(unit["parent"] != item["section"] for item in targets):
+                    publications.append({"vertical": vertical, "status": "skipped", "reason": "目标单元无法确认"})
+                    continue
+                siblings = [node for node in tree.values() if node["category"] == "vertical" and node["parent"] == unit["parent"] and node["name"].strip() == "赋能内容"]
+                if len(siblings) != 1 or siblings[0]["id"] != vertical:
+                    publications.append({"vertical": vertical, "status": "skipped", "reason": "目标单元无法唯一定位"})
+                    continue
+                publish_error = None
+                try:
+                    studio.publish_vertical(vertical)
+                except Exception as exc:
+                    publish_error = exc
+                current = _index_tree(studio.get_course_publication_structure(identity["course_id"]), identity["course_id"])
+                state = current.get(vertical, {})
+                status = "complete" if state.get("published") is True and state.get("has_changes") is False else "unconfirmed"
+                entry = {"vertical": vertical, "status": status}
+                if status != "complete" and isinstance(publish_error, WorkflowError) and publish_error.code in {"authentication", "permission"}:
+                    entry.update({"status": "failed", "error": publish_error.code, "reason": publish_error.message})
+                publications.append(entry)
+            except Exception as exc:
+                entry = {"vertical": vertical, "status": "unconfirmed", "reason": "发布状态回读失败"}
+                if isinstance(exc, WorkflowError):
+                    entry.update({"error": exc.code, "reason": exc.message})
+                publications.append(entry)
         status = "complete" if all(x["status"] == "complete" and x.get("summary", "complete") == "complete" for x in components + publications) else "partial"
         result = {"status": status, "course_id": identity["course_id"], "components": components,
                   "publications": publications, "exam": exam, "work_dir": str(directory),

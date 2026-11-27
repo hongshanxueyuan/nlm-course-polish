@@ -44,6 +44,37 @@ class _PollEditor(HTMLParser):
             self._feedback = None
 
 
+class _DebateEditor(HTMLParser):
+    INPUTS = {"display_name", "positive_title", "negative_title"}
+    TEXTAREAS = {"debate_title", "positive_description", "negative_description"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.values: dict[str, list[str]] = {}
+        self._key: str | None = None
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        fields = dict(attrs)
+        identifier = fields.get("id") or ""
+        if not identifier.startswith("debate_edit_"):
+            return
+        key = identifier.removeprefix("debate_edit_")
+        if tag == "input" and key in self.INPUTS:
+            self.values.setdefault(key, []).append(fields.get("value") or "")
+        elif tag == "textarea" and key in self.TEXTAREAS:
+            self._key, self._parts = key, []
+
+    def handle_data(self, data: str) -> None:
+        if self._key is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "textarea" and self._key is not None:
+            self.values.setdefault(self._key, []).append("".join(self._parts))
+            self._key = None
+
+
 class StudioClient:
     """Narrow Studio reader/writer. Cookie credentials take precedence over account/password."""
 
@@ -173,7 +204,7 @@ class StudioClient:
         block = self._request("GET", "/xblock/" + path)
         if not isinstance(block, dict):
             raise WorkflowError("studio_error", "Studio 组件数据格式无效。")
-        if "+type@poll+" in locator:
+        if "+type@poll+" in locator or "+type@survey+" in locator:
             editor = self._request("GET", "/xblock/" + path + "/studio_view")
             parser = _PollEditor()
             if isinstance(editor, dict) and isinstance(editor.get("html"), str):
@@ -185,24 +216,40 @@ class StudioClient:
                 metadata["question"] = parser.questions[0]
             if len(parser.feedbacks) == 1:
                 metadata["feedback"] = parser.feedbacks[0]
-            answers = metadata.get("answers")
-            if isinstance(answers, list):
-                converted = []
-                for answer in answers:
-                    if isinstance(answer, (list, tuple)) and len(answer) == 2 and isinstance(answer[1], dict):
-                        converted.append({"key": answer[0], **answer[1]})
-                    elif isinstance(answer, dict):
-                        converted.append(answer)
-                metadata["answers"] = converted
+            for key in ("questions", "answers"):
+                entries = metadata.get(key)
+                if isinstance(entries, list):
+                    converted = []
+                    for entry in entries:
+                        if isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], dict):
+                            converted.append({"key": entry[0], **entry[1]})
+                        elif isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], str):
+                            converted.append({"key": entry[0], "label": entry[1]})
+                        elif isinstance(entry, dict):
+                            converted.append(entry)
+                    metadata[key] = converted
+            block["metadata"] = metadata
+        elif "+type@debate+" in locator:
+            editor = self._request("GET", "/xblock/" + path + "/studio_view")
+            parser = _DebateEditor()
+            if isinstance(editor, dict) and isinstance(editor.get("html"), str):
+                parser.feed(editor["html"])
+            metadata = dict(block.get("metadata") or {})
+            for key, values in parser.values.items():
+                if len(values) == 1:
+                    metadata[key] = values[0]
             block["metadata"] = metadata
         return block
 
     def create_block(self, parent: str, category: str) -> str:
         self._locator(parent, "vertical")
-        if category != "poll":
-            raise WorkflowError("invalid_plan", "当前切片只能创建投票。")
+        if category not in {"poll", "survey", "discussion", "word_cloud", "debate"}:
+            raise WorkflowError("invalid_plan", "互动类型不受支持。")
+        body = {"parent_locator": parent, "category": category}
+        if category == "discussion":
+            body["type"] = "discussion"
         result = self._request("POST", "/xblock/", parent=parent,
-                               json={"parent_locator": parent, "category": category})
+                               json=body)
         locator = result.get("locator") if isinstance(result, dict) else None
         self._locator(locator, category)
         return locator
@@ -212,6 +259,33 @@ class StudioClient:
         path = self._locator(locator, "poll")
         body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
         self._request("POST", "/xblock/" + path + "/handler/studio_submit", parent=parent, data=body,
+                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+
+    def configure_survey(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
+        self._locator(parent, "vertical")
+        path = self._locator(locator, "survey")
+        body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+        self._request("POST", "/xblock/" + path + "/handler/studio_submit", parent=parent, data=body,
+                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+
+    def configure_discussion(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
+        self._locator(parent, "vertical")
+        path = self._locator(locator, "discussion")
+        body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+        self._request("POST", "/xblock/" + path + "/handler/submit_studio_edits", parent=parent, data=body,
+                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+
+    def configure_word_cloud(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
+        self._locator(parent, "vertical")
+        path = self._locator(locator, "word_cloud")
+        self._request("POST", "/xblock/" + path, parent=parent,
+                      headers={"X-HTTP-Method-Override": "PUT"}, json={"metadata": fields})
+
+    def configure_debate(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
+        self._locator(parent, "vertical")
+        path = self._locator(locator, "debate")
+        body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+        self._request("POST", "/xblock/" + path + "/handler/save_debate", parent=parent, data=body,
                       headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
 
     def reorder_children(self, parent: str, children: list[str]) -> None:

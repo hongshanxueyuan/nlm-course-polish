@@ -66,6 +66,8 @@ def main() -> int:
                     plan = json.loads(args.plan.read_text(encoding="utf-8"))
                 except (OSError, ValueError) as exc:
                     raise WorkflowError("invalid_plan", "教学方案文件不可读取。") from exc
+                if isinstance(plan, dict) and isinstance(plan.get("analysis"), dict) and "interactions" not in plan:
+                    plan = plan["analysis"]
                 analyze = lambda analysis: plan
             else:
                 analyze = None
