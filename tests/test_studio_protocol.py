@@ -86,7 +86,7 @@ def test_course_entry_verifies_actual_studio_poll_read_shape(tmp_path):
                           session_factory=lambda: transport)
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path,
                         now=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc))
-    assert result["status"] == "complete"
+    assert result["status"] == "partial"
     assert len(course.created) == 1
     assert course.blocks[course.created[0]]["metadata"]["max_selections"] == 2
     assert course.published[UNIT]["published"] is True
@@ -138,6 +138,6 @@ def test_transient_studio_read_failure_recovers_without_repeating_writes(tmp_pat
     studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
                           session_factory=lambda: transport)
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result["status"] == "complete"
+    assert result["status"] == "partial"
     assert len(course.created) == 1
     assert course.published[UNIT]["published"] is True

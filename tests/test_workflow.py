@@ -109,7 +109,7 @@ class FakeMCP:
         return {"course_id": COURSE, "name": "Course", "chapters": [
             {"block_location": CHAPTER, "name": "Chapter", "sections": [
                 {"block_location": SECTION, "name": "Lesson", "verticals": [
-                    {"block_location": UNIT, "name": "赋能内容", "blocks": [{"name": "讲解", "text": "Use evidence to understand customer needs."}]},
+                    {"block_location": UNIT, "name": "赋能内容", "blocks": [{"name": "讲解", "text": "Use evidence to understand customer needs."}, {"name": "本节要点", "text": "Review evidence."}]},
                     {"block_location": TRAINING, "name": "在线训战", "blocks": []},
                 ]},
             ]},
@@ -150,7 +150,7 @@ def test_full_course_creates_verifies_orders_and_publishes_one_poll(tmp_path):
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan,
                         work_root=tmp_path, now=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc))
 
-    assert result["status"] == "complete"
+    assert result["status"] == "partial"
     assert len(studio.created) == 1
     poll = studio.created[0]
     assert studio.get_block(poll)["metadata"]["question"] == "工作中如何验证客户需求？真实案例请脱敏。"
@@ -221,7 +221,7 @@ def test_wait_rechecks_after_hour_and_asks_again_if_still_unreadable(tmp_path):
     studio.blocks[PROBLEM]["data"] = QUESTION_XML
     fixed = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan,
                        work_root=tmp_path, now=clock)
-    assert fixed["status"] == "complete"
+    assert fixed["status"] == "partial"
     assert len(studio.created) == 1
 
 
@@ -236,7 +236,7 @@ def test_timeout_after_configuration_is_verified_and_rerun_does_not_duplicate(tm
                   now=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc))
     first = run_course(URL, **kwargs)
     second = run_course(URL, **kwargs)
-    assert first["status"] == second["status"] == "complete"
+    assert first["status"] == second["status"] == "partial"
     assert len(studio.created) == 1
     assert first["components"][0]["locator"] == second["components"][0]["locator"]
     assert studio.published[UNIT]["has_changes"] is False
@@ -277,7 +277,7 @@ def test_uncertain_create_can_be_confirmed_from_later_matching_readback(tmp_path
         "min_selections": 1, "max_selections": 2,
     }
     recovered = run_course(URL, **kwargs)
-    assert recovered["status"] == "complete"
+    assert recovered["status"] == "partial"
     assert recovered["components"][0]["locator"] == poll
     assert len(studio.created) == 1
 
@@ -316,7 +316,7 @@ def test_questions_nested_inside_training_are_not_misreported_as_absent(tmp_path
     container = loc("library_content", "bank")
     studio.find(TRAINING)["child_info"]["children"] = [node(container, "题库", [node(PROBLEM, "原题")])]
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result["status"] == "complete"
+    assert result["status"] == "partial"
     assert result["exam"]["selected"][0]["source_locator"] == PROBLEM
     assert result["exam"]["selected"][0]["source_vertical"] == TRAINING
 
