@@ -1,4 +1,7 @@
 import copy
+import json
+
+import pytest
 
 from scripts.course_polish import run_course
 from tests.test_coursewide import CoursewideStudio
@@ -114,6 +117,61 @@ def test_completed_exam_and_interaction_resume_without_duplicates(tmp_path):
     assert len(studio.created) == 1
     assert studio.deleted == [TRAINING]
     assert second['exam']['question_count'] == second['exam']['score'] == 1
+
+
+@pytest.mark.parametrize('interrupted_category', ['sequential', 'vertical'])
+def test_resumes_recorded_empty_exam_container_from_concise_outline(tmp_path, interrupted_category):
+    from scripts.course_polish import WorkflowError
+
+    class ConciseEmptyStudio(ExamStudio):
+        def __init__(self):
+            super().__init__()
+            self.interrupted = False
+            self.fail_next_read = False
+
+        def create_exam_block(self, parent, category, display_name):
+            locator = super().create_exam_block(parent, category, display_name)
+            if category == interrupted_category and not self.interrupted:
+                self.interrupted = True
+                self.fail_next_read = True
+            return locator
+
+        def get_course_structure(self, course_id):
+            if self.fail_next_read:
+                self.fail_next_read = False
+                raise WorkflowError('network', '创建后暂时无法读取大纲。')
+            tree = super().get_course_structure(course_id)
+
+            def omit_empty_child_info(item):
+                info = item.get('child_info')
+                if item['category'] in {'sequential', 'vertical'} and isinstance(info, dict) and info.get('children') == []:
+                    item.pop('child_info')
+                    item['has_children'] = True
+                    return
+                for child in info.get('children', []) if isinstance(info, dict) else []:
+                    omit_empty_child_info(child)
+
+            omit_empty_child_info(tree)
+            return tree
+
+    studio = ConciseEmptyStudio()
+    first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    expected_created = 1 if interrupted_category == 'sequential' else 2
+    assert first['status'] == 'partial'
+    assert len(studio.exam_created) == expected_created
+    checkpoint = json.loads(next(tmp_path.rglob('exam-actions.json')).read_text(encoding='utf-8'))
+    key = 'section' if interrupted_category == 'sequential' else 'vertical'
+    recorded = checkpoint['nodes'][key]['locator']
+    assert recorded == studio.exam_created[-1]
+    assert studio.find(TRAINING) is not None
+
+    second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert second['status'] == 'complete'
+    assert len(studio.exam_created) == 3
+    assert recorded == studio.exam_created[expected_created - 1]
+    assert len(studio.created) == 1
+    assert studio.deleted == [TRAINING]
+    assert second['exam']['score'] == 1
 
 
 def test_changed_original_question_is_preserved_before_deletion(tmp_path):

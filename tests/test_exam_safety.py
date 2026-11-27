@@ -2,6 +2,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts import nlm_course_polish
 from scripts.course_polish import WorkflowError, run_course
 from tests.test_workflow import COURSE, FakeMCP, FakeStudio, PROBLEM, UNIT, URL, analysis_plan
@@ -131,12 +133,13 @@ def test_previous_interaction_plan_resumes_after_question_settings_are_added(mon
     assert len(studio.created) == 1
 
 
-def test_concise_outline_still_requires_complete_children(tmp_path):
+@pytest.mark.parametrize('invalid_child_info', [None, {}, {'children': None}, {'children': 'invalid'}, {'children': [None]}])
+def test_concise_outline_rejects_explicit_malformed_children(tmp_path, invalid_child_info):
     class IncompleteOutline(FakeStudio):
         def get_course_structure(self, course_id):
             tree = super().get_course_structure(course_id)
             unit = tree['child_info']['children'][0]['child_info']['children'][0]['child_info']['children'][0]
-            unit.pop('child_info')
+            unit['child_info'] = invalid_child_info
             unit['has_children'] = True
             return tree
     studio = IncompleteOutline()
