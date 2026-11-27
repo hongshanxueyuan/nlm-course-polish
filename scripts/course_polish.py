@@ -144,14 +144,24 @@ def _course_dir(root: Path, identity: dict[str, str]) -> Path:
 
 
 def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
-    info = node.get("child_info")
-    children = info.get("children") if isinstance(info, dict) else node.get("children")
-    if children is None:
-        if node.get("has_children"):
-            raise WorkflowError("structure_incomplete", "Studio 课程结构的子组件列表不完整。")
+    if "has_children" in node and type(node["has_children"]) is not bool:
+        raise WorkflowError("structure_incomplete", "Studio 课程结构的子组件标志无效。")
+    if "child_info" in node:
+        info = node["child_info"]
+        if not isinstance(info, dict) or "children" not in info:
+            raise WorkflowError("structure_incomplete", "Studio 课程结构的子组件列表无效。")
+        children = info["children"]
+    elif "children" in node:
+        children = node["children"]
+    else:
+        if node.get("category") in {"course", "chapter", "sequential", "vertical"} and node.get("has_children") is not True:
+            raise WorkflowError("structure_incomplete", "Studio 课程结构的空容器无法确认。")
+        # Studio concise outlines omit child_info for containers whose child list is empty.
         return []
     if not isinstance(children, list) or any(not isinstance(c, dict) for c in children):
         raise WorkflowError("structure_incomplete", "Studio 课程结构的子组件列表无效。")
+    if children and node.get("has_children") is False:
+        raise WorkflowError("structure_incomplete", "Studio 课程结构的子组件标志与列表不一致。")
     return children
 
 
@@ -167,10 +177,7 @@ def _index_tree(tree: Any, course_id: str, *, publication: bool = False) -> dict
         category = str(node.get("category") or "").lower()
         if not match or match.groups()[:3] != expected_parts or match.group(4) != category or locator in index:
             raise WorkflowError("structure_incomplete", "Studio 组件定位无效、重复或不属于目标课程。")
-        if publication and category == "vertical" and "child_info" not in node and "children" not in node:
-            children = []
-        else:
-            children = _children(node)
+        children = _children(node)
         index[locator] = {"id": locator, "parent": parent, "category": category,
                           "name": str(node.get("display_name") or node.get("name") or ""),
                           "children": [c.get("id") or c.get("locator") or c.get("block_location") for c in children],
