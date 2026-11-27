@@ -1068,7 +1068,7 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         exam_result["unconfirmed_units"] = unconfirmed
         if unit_read_error:
             exam_result["unit_read_error"] = unit_read_error
-        if unconfirmed and exam_result.get("status") in {"complete", "skipped"}:
+        if (unconfirmed or unit_read_error) and exam_result.get("status") in {"complete", "skipped"}:
             exam_result.update({"status": "unconfirmed", **(unit_read_error or {"reason": "原在线训战的最终状态无法确认。"})})
         exam_incomplete = (exam_result.get("status") in {"failed", "unconfirmed", "partial"}
                            or exam_result.get("status") == "skipped" and not exam.get("skipped"))

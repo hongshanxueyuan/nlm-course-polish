@@ -433,6 +433,44 @@ def test_final_original_unit_read_failure_reports_its_actual_cause(tmp_path):
     assert '权限不足' in result['exam']['reason']
 
 
+def test_final_structure_read_failure_is_unconfirmed_even_without_original_units(tmp_path):
+    from scripts.course_polish import WorkflowError
+
+    class NoTrainingMCP(FakeMCP):
+        def get_runtime_course_content(self, tenant, course_id):
+            data = super().get_runtime_course_content(tenant, course_id)
+            verticals = data['chapters'][0]['sections'][0]['verticals']
+            data['chapters'][0]['sections'][0]['verticals'] = [v for v in verticals if v['block_location'] != TRAINING]
+            return data
+
+        def get_course_structure(self, tenant, course_id):
+            data = super().get_course_structure(tenant, course_id)
+            data['course_structure'] = [b for b in data['course_structure'] if b['block_location'] not in {TRAINING, PROBLEM}]
+            return data
+
+    class FinalReadForbidden(ExamStudio):
+        def __init__(self):
+            super().__init__()
+            self.grading_reads = 0
+            self.delete_vertical(TRAINING)
+
+        def get_grading_settings(self, course_id):
+            self.grading_reads += 1
+            return super().get_grading_settings(course_id)
+
+        def get_course_structure(self, course_id):
+            if self.grading_reads >= 2:
+                raise WorkflowError('permission', '最终课程结构权限不足。')
+            return super().get_course_structure(course_id)
+
+    studio = FinalReadForbidden()
+    result = run_course(URL, mcp=NoTrainingMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path,
+                        decide=lambda context: 'continue')
+    assert result['status'] == 'partial'
+    assert result['exam']['status'] == 'unconfirmed'
+    assert result['exam']['error'] == 'permission'
+
+
 def test_uncertain_exam_save_never_overwrites_later_changes_on_resume(tmp_path):
     class InterruptedSave(ExamStudio):
         def __init__(self):
