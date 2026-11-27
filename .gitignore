@@ -1,5 +1,6 @@
 /.scratch/
 /.dependencies/
+/course-polish/
 __pycache__/
 .pytest_cache/
 *.py[cod]
