@@ -185,6 +185,7 @@ def test_course_without_questions_requires_choice_before_deleting(tmp_path):
     assert not studio.exam_created
     assert studio.find(TRAINING) is None
     assert continued['exam']['question_count'] == 0
+    assert continued['exam']['preserved_units'] == []
     assert list(tmp_path.rglob('migration-snapshot.json'))
 
 
@@ -314,6 +315,8 @@ def test_partial_deletion_recovers_original_question_pool_without_repeating_unce
     second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=select_all, work_root=tmp_path)
     assert first['exam']['status'] == second['exam']['status'] == 'partial'
     assert studio.find(TRAINING) is None and studio.find(TRAINING_2) is not None
+    assert first['exam']['preserved_units'] == second['exam']['preserved_units'] == []
+    assert first['exam']['unconfirmed_units'] == second['exam']['unconfirmed_units'] == [TRAINING_2]
     assert len(studio.exam_created) == 4
     assert len(studio.created) == 1
     assert second['exam']['question_count'] == 2
@@ -405,6 +408,31 @@ def test_exam_grading_permission_failure_reports_actual_reason_and_keeps_origina
     assert studio.published[loc('vertical', 'teaching')]['published']
 
 
+def test_final_original_unit_read_failure_reports_its_actual_cause(tmp_path):
+    from scripts.course_polish import WorkflowError
+
+    class FinalReadForbidden(ExamStudio):
+        def __init__(self):
+            super().__init__()
+            self.grading_reads = 0
+
+        def get_grading_settings(self, course_id):
+            self.grading_reads += 1
+            return super().get_grading_settings(course_id)
+
+        def get_course_structure(self, course_id):
+            if self.grading_reads >= 3:
+                raise WorkflowError('permission', '最终课程结构权限不足。')
+            return super().get_course_structure(course_id)
+
+    studio = FinalReadForbidden()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert result['status'] == 'partial'
+    assert result['exam']['unconfirmed_units'] == [TRAINING]
+    assert result['exam']['error'] == 'permission'
+    assert '权限不足' in result['exam']['reason']
+
+
 def test_uncertain_exam_save_never_overwrites_later_changes_on_resume(tmp_path):
     class InterruptedSave(ExamStudio):
         def __init__(self):
@@ -445,6 +473,17 @@ def test_stale_mcp_training_missing_from_studio_requires_choice_without_duplicat
     assert not studio.created
 
 
+def test_missing_original_unit_remains_unconfirmed_when_user_continues(tmp_path):
+    studio = ExamStudio()
+    studio.delete_vertical(TRAINING)
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path,
+                        decide=lambda context: 'continue')
+    assert result['exam']['preserved_units'] == []
+    assert result['exam']['unconfirmed_units'] == [TRAINING]
+    assert result['status'] == 'partial'
+    assert not studio.exam_created
+
+
 def test_partial_deletion_with_changed_remaining_question_requires_new_choice(tmp_path):
     class UncertainSecond(TwoTrainingStudio):
         def delete_vertical(self, locator):
@@ -462,6 +501,10 @@ def test_partial_deletion_with_changed_remaining_question_requires_new_choice(tm
     assert studio.find(TRAINING_2) is not None
     assert len(studio.exam_created) == 4
     assert next(tmp_path.rglob('source-questions.json')).read_text(encoding='utf-8') == original
+    continued = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=select_all, work_root=tmp_path,
+                           decide=lambda context: 'continue')
+    assert continued['exam']['preserved_units'] == [TRAINING_2]
+    assert continued['exam']['unconfirmed_units'] == []
 
 
 def test_grader_timeout_is_confirmed_by_readback(tmp_path):

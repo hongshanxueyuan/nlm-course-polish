@@ -222,7 +222,7 @@ def _verify_mcp(identity: dict[str, str], base: Any, runtime: Any, source: Any,
         raise WorkflowError("source_mismatch", "实时课程讲解不完整。")
     root = studio_roots[0]["id"]
     runtime_verticals = set()
-    runtime_text_counts = {}
+    runtime_distinct_text_counts = {}
     for chapter in chapters:
         chapter_id = match(chapter, "chapter", root)
         if not isinstance(chapter.get("sections"), list):
@@ -238,10 +238,9 @@ def _verify_mcp(identity: dict[str, str], base: Any, runtime: Any, source: Any,
                 runtime_verticals.add(vertical_id)
                 if not isinstance(vertical.get("blocks"), list):
                     raise WorkflowError("source_mismatch", "实时课程讲解内容不完整。")
-                runtime_text_counts[vertical_id] = sum(
-                    isinstance(block, dict) and isinstance(block.get("text"), str) and bool(block["text"].strip())
-                    for block in vertical["blocks"]
-                )
+                texts = {" ".join(block["text"].split()) for block in vertical["blocks"]
+                         if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"].strip()}
+                runtime_distinct_text_counts[vertical_id] = len(texts)
     teaching = {node["id"] for node in studio_index.values()
                 if node["category"] == "vertical" and node["name"].strip() == "赋能内容"}
     if not teaching.issubset(runtime_verticals):
@@ -254,7 +253,7 @@ def _verify_mcp(identity: dict[str, str], base: Any, runtime: Any, source: Any,
         text_components = [child for child in children if child["category"] in {"html", "imagesgallery"}]
         lecture_components = [child for child in text_components if child["name"].strip() != "本节要点"]
         required = len(lecture_components) + int(len(lecture_components) != len(text_components))
-        if not lecture_components or runtime_text_counts[locator] < required:
+        if not lecture_components or runtime_distinct_text_counts[locator] < required:
             raise WorkflowError("source_mismatch", "实时讲解缺失或无法覆盖 Studio 中的教学内容。")
 
 
@@ -470,7 +469,8 @@ def _collect(identity: dict[str, str], mcp: Any, studio: Any, records: dict[str,
             inventory.append({**block, "saved": saved})
     stable = {"identity": identity, "studio": index, "runtime": runtime, "source": source,
               "questions": questions, "incomplete": incomplete, "incomplete_reasons": incomplete_reasons,
-              "training": training, "inventory": inventory, "migration_resumed": snapshot is not None}
+              "training": training, "inventory": inventory, "migration_resumed": snapshot is not None,
+              "migration_deleted": sorted(deleted)}
     fingerprint = _fingerprint(stable, records, uncertain)
     return {**stable, "source_fingerprint": fingerprint}
 
@@ -880,6 +880,32 @@ def _apply_interaction(identity: dict[str, str], studio: Any, item: dict[str, An
             "summary": summary_status, "summary_reason": summary_reason}
 
 
+def _training_unit_report(identity: dict[str, str], studio: Any, units: list[dict[str, Any]],
+                          deletions: list[dict[str, Any]], known_deleted: set[str]) -> tuple[list[str], list[str], dict[str, str] | None]:
+    """Report retained and uncertain original units from the final Studio structure."""
+    try:
+        current = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
+    except WorkflowError as exc:
+        return [], [unit["id"] for unit in units], {"error": exc.code, "reason": exc.message}
+    except Exception:
+        return [], [unit["id"] for unit in units], {"error": "studio_error", "reason": "原单元最终状态无法回读。"}
+    deletion_status = {item.get("vertical"): item.get("status") for item in deletions}
+    preserved, unconfirmed = [], []
+    for unit in units:
+        locator = unit["id"]
+        actual = current.get(locator)
+        outcome = deletion_status.get(locator)
+        if actual is None:
+            if outcome != "complete" and locator not in known_deleted:
+                unconfirmed.append(locator)
+        elif (locator in known_deleted or outcome in {"complete", "unconfirmed"}
+              or any(actual.get(key) != unit.get(key) for key in ("category", "parent", "name", "children"))):
+            unconfirmed.append(locator)
+        else:
+            preserved.append(locator)
+    return preserved, unconfirmed, None
+
+
 def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_root: Path,
                decide: Any = None, now: Any = None) -> dict[str, Any]:
     """Run the public course workflow with host MCP, Studio, planning and clock adapters."""
@@ -1029,6 +1055,21 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
                     exam_result.update({"status": "unconfirmed", "reason": "最终评分配置与改造前不一致。"})
             except Exception:
                 exam_result.update({"status": "unconfirmed", "reason": "最终评分配置无法回读。"})
+        preserved, unconfirmed, unit_read_error = _training_unit_report(identity, studio, analysis["training"],
+                                                                        exam_result.get("deletions", []),
+                                                                        set(analysis.get("migration_deleted", [])))
+        for locator, detail in analysis["incomplete_reasons"].items():
+            if detail.get("error") == "original_unit_unconfirmed":
+                if locator in preserved:
+                    preserved.remove(locator)
+                if locator not in unconfirmed:
+                    unconfirmed.append(locator)
+        exam_result["preserved_units"] = preserved
+        exam_result["unconfirmed_units"] = unconfirmed
+        if unit_read_error:
+            exam_result["unit_read_error"] = unit_read_error
+        if unconfirmed and exam_result.get("status") in {"complete", "skipped"}:
+            exam_result.update({"status": "unconfirmed", **(unit_read_error or {"reason": "原在线训战的最终状态无法确认。"})})
         exam_incomplete = (exam_result.get("status") in {"failed", "unconfirmed", "partial"}
                            or exam_result.get("status") == "skipped" and not exam.get("skipped"))
         status = "complete" if (not exam_incomplete
