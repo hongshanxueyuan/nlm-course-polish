@@ -759,6 +759,35 @@ def _analysis_input(analysis: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _move_unique_summary_to_end(identity: dict[str, str], studio: Any, locator: str,
+                                index: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    children = index[locator]["children"]
+    summaries = [child for child in children if index[child]["name"].strip() == "本节要点"]
+    if len(summaries) != 1:
+        reason = "未找到本节要点" if not summaries else "本节要点不唯一"
+        return {"status": "skipped", "reason": reason, "changed": False}
+
+    summary = summaries[0]
+    desired = [child for child in children if child != summary] + [summary]
+    if desired == children:
+        return {"status": "complete", "reason": "", "changed": False}
+
+    try:
+        studio.reorder_children(locator, desired)
+    except Exception:
+        pass
+    try:
+        after = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
+        confirmed = after[locator]["children"] == desired
+    except Exception as exc:
+        result = {"status": "unconfirmed", "reason": "本节要点回读失败", "changed": True}
+        if isinstance(exc, WorkflowError):
+            result.update({"error": exc.code, "reason": exc.message})
+        return result
+    return {"status": "complete" if confirmed else "unconfirmed",
+            "reason": "" if confirmed else "本节要点顺序未确认", "changed": True}
+
+
 def _order_summaries(identity: dict[str, str], studio: Any) -> tuple[list[dict[str, Any]], list[str]]:
     course_id = identity["course_id"]
     current = _index_tree(studio.get_course_structure(course_id), course_id)
@@ -772,24 +801,16 @@ def _order_summaries(identity: dict[str, str], studio: Any) -> tuple[list[dict[s
             continue
         try:
             current = _index_tree(studio.get_course_structure(course_id), course_id)
-            children = current[locator]["children"]
-            summaries = [child for child in children if current[child]["name"].strip() == "本节要点"]
-            if len(summaries) != 1:
-                results.append({"vertical": locator, "status": "skipped", "reason": "本节要点缺失或不唯一"})
-                continue
-            summary = summaries[0]
-            desired = [child for child in children if child != summary] + [summary]
-            if desired != children:
+            summary_result = _move_unique_summary_to_end(identity, studio, locator, current)
+            if summary_result["changed"]:
                 publish.append(locator)
-                try:
-                    studio.reorder_children(locator, desired)
-                except Exception:
-                    pass
-                after = _index_tree(studio.get_course_structure(course_id), course_id)
-                if after[locator]["children"] != desired:
-                    results.append({"vertical": locator, "status": "unconfirmed", "reason": "本节要点顺序未确认"})
-                    continue
-            results.append({"vertical": locator, "status": "complete"})
+            entry = {"vertical": locator, "status": summary_result["status"]}
+            if summary_result["reason"]:
+                entry["reason"] = ("本节要点缺失或不唯一" if summary_result["status"] == "skipped"
+                                    else summary_result["reason"])
+            if summary_result.get("error"):
+                entry["error"] = summary_result["error"]
+            results.append(entry)
         except Exception as exc:
             entry = {"vertical": locator, "status": "unconfirmed", "reason": "本节要点回读失败"}
             if isinstance(exc, WorkflowError):
@@ -866,25 +887,11 @@ def _apply_interaction(identity: dict[str, str], studio: Any, item: dict[str, An
     if not matches_content(studio.get_block(locator), expected):
         return {"id": item["id"], "vertical": unit["id"], "locator": locator, "status": "failed", "reason": "互动保存内容与方案不一致"}
     current = _index_tree(studio.get_course_structure(course_id), course_id)
-    children = current[unit["id"]]["children"]
-    summaries = [c for c in children if current[c]["name"].strip() == "本节要点"]
-    summary_status = "skipped"
-    summary_reason = "未找到本节要点" if not summaries else "本节要点不唯一"
-    if len(summaries) == 1:
-        summary = summaries[0]
-        order = [c for c in children if c != summary] + [summary]
-        if order != children:
-            try:
-                studio.reorder_children(unit["id"], order)
-            except Exception:
-                pass
-        after = _index_tree(studio.get_course_structure(course_id), course_id)
-        summary_status = "complete" if after[unit["id"]]["children"] == order else "unconfirmed"
-        summary_reason = "" if summary_status == "complete" else "本节要点顺序未能确认"
+    summary_result = _move_unique_summary_to_end(identity, studio, unit["id"], current)
     _record(path, records, item["id"], {"status": "configured", "signature": signature,
                                         "vertical": unit["id"], "locator": locator})
     return {"id": item["id"], "locator": locator, "vertical": unit["id"], "status": "complete",
-            "summary": summary_status, "summary_reason": summary_reason}
+            "summary": summary_result["status"], "summary_reason": summary_result["reason"]}
 
 
 def _training_unit_report(identity: dict[str, str], studio: Any, units: list[dict[str, Any]],

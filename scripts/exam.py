@@ -221,8 +221,8 @@ def _matches_problem(block: Any, source_xml: str, expected: list[dict[str, Any]]
         return False
 
 
-def _node(identity: dict[str, str], studio: Any, directory: Path, actions: dict[str, Any],
-          key: str, parent: str, category: str, display_name: str) -> tuple[str | None, str]:
+def _ensure_exam_node(identity: dict[str, str], studio: Any, directory: Path, actions: dict[str, Any],
+                      key: str, parent: str, category: str, display_name: str) -> tuple[str | None, str]:
     course = identity['course_id']
     record = actions.setdefault('nodes', {}).get(key)
     current = _index_tree(studio.get_course_structure(course), course)
@@ -357,13 +357,17 @@ def apply_exam(identity: dict[str, str], studio: Any, directory: Path, analysis:
     if selected and len(summaries) != 1:
         result.update(status='skipped', reason='无法唯一定位总结章，保留原在线训战')
         return result
-    try:
-        grading = studio.get_grading_settings(identity['course_id'])
-    except Exception as exc:
-        result.update(status='failed', reason='无法读取课程评分配置，保留原在线训战')
-        if isinstance(exc, WorkflowError):
-            result.update(error=exc.code, reason=exc.message)
-        return result
+    if selected:
+        try:
+            grading = studio.get_grading_settings(identity['course_id'])
+        except Exception as exc:
+            result.update(status='failed', reason='无法读取课程评分配置，保留原在线训战')
+            if isinstance(exc, WorkflowError):
+                result.update(error=exc.code, reason=exc.message)
+            return result
+    else:
+        grading = None
+        result['grading_status'] = 'not_required'
     graders = grading.get('graders') if isinstance(grading, dict) else None
     if selected and (not isinstance(graders, list) or sum(isinstance(g, dict) and g.get('type') == '通关考试' for g in graders) != 1):
         result.update(status='skipped', reason='课程缺少唯一的通关考试评分类别，保留原在线训战')
@@ -377,17 +381,18 @@ def apply_exam(identity: dict[str, str], studio: Any, directory: Path, analysis:
         _atomic_json(_snapshot_path(directory), snapshot)
         actions = {'snapshot_digest': _digest(snapshot), 'nodes': {}, 'deletions': {}}
         _checkpoint(directory, actions)
-    elif (snapshot.get('grading') != grading or snapshot.get('selected') != [q['id'] for q in selected]
+    elif ((selected and snapshot.get('grading') != grading)
+          or snapshot.get('selected') != [q['id'] for q in selected]
           or snapshot.get('excluded') != exam.get('excluded', [])):
         result.update(status='unconfirmed', reason='评分配置或选题与原始记录不一致，保留原在线训战')
         return result
-    result['grading_before'] = snapshot['grading']
-    result['grading_after'] = grading
     if not selected:
         result['deletions'] = _delete_units(identity, studio, directory, actions, snapshot)
         result.update(status='complete' if all(x['status'] == 'complete' for x in result['deletions']) else 'partial',
                       reason='课程无原题' if no_questions else '筛选后没有可用原题')
         return result
+    result['grading_before'] = snapshot['grading']
+    result['grading_after'] = grading
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for question in selected:
         grouped[question['source_locator']].append(question)
@@ -401,7 +406,7 @@ def apply_exam(identity: dict[str, str], studio: Any, directory: Path, analysis:
         except (ValueError, ET.ParseError) as exc:
             result.update(status='failed', reason=str(exc))
             return result
-    section, status = _node(identity, studio, directory, actions, 'section', summaries[0]['id'], 'sequential', '通关考试')
+    section, status = _ensure_exam_node(identity, studio, directory, actions, 'section', summaries[0]['id'], 'sequential', '通关考试')
     if not section:
         result.update(status=status, reason='考试节创建或身份无法确认，保留原在线训战')
         record = actions.get('nodes', {}).get('section', {})
@@ -438,7 +443,7 @@ def apply_exam(identity: dict[str, str], studio: Any, directory: Path, analysis:
     except Exception:
         result.update(status='unconfirmed', reason='考试评分类别设置或回读失败，保留原在线训战')
         return result
-    vertical, status = _node(identity, studio, directory, actions, 'vertical', section, 'vertical', '通关考试')
+    vertical, status = _ensure_exam_node(identity, studio, directory, actions, 'vertical', section, 'vertical', '通关考试')
     if not vertical:
         result.update(status=status, reason='考试单元创建或身份无法确认，保留原在线训战')
         record = actions.get('nodes', {}).get('vertical', {})
@@ -449,7 +454,7 @@ def apply_exam(identity: dict[str, str], studio: Any, directory: Path, analysis:
     for i, (source_locator, group) in enumerate(grouped.items(), 1):
         key = 'problem:' + source_locator
         name = f'考试题 {i}'
-        problem, status = _node(identity, studio, directory, actions, key, vertical, 'problem', name)
+        problem, status = _ensure_exam_node(identity, studio, directory, actions, key, vertical, 'problem', name)
         if not problem:
             result['problems'].append({'source': source_locator, 'status': status})
             result.update(status=status, reason='考试题创建或身份无法确认，保留原在线训战')

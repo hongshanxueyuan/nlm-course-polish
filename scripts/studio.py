@@ -293,19 +293,18 @@ class StudioClient:
         path = self._locator(locator, "vertical")
         self._request("DELETE", "/xblock/" + path, parent=locator)
 
-    def configure_poll(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
+    def _submit_poll_or_survey(self, parent: str, locator: str, category: str, fields: dict[str, Any]) -> None:
         self._locator(parent, "vertical")
-        path = self._locator(locator, "poll")
+        path = self._locator(locator, category)
         body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
         self._request("POST", "/xblock/" + path + "/handler/studio_submit", parent=parent, data=body,
                       headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
 
+    def configure_poll(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
+        self._submit_poll_or_survey(parent, locator, "poll", fields)
+
     def configure_survey(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
-        self._locator(parent, "vertical")
-        path = self._locator(locator, "survey")
-        body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
-        self._request("POST", "/xblock/" + path + "/handler/studio_submit", parent=parent, data=body,
-                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+        self._submit_poll_or_survey(parent, locator, "survey", fields)
 
     def configure_discussion(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
         self._locator(parent, "vertical")

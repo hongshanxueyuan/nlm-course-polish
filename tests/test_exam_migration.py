@@ -247,6 +247,32 @@ def test_course_without_questions_requires_choice_before_deleting(tmp_path):
     assert list(tmp_path.rglob('migration-snapshot.json'))
 
 
+def test_course_without_questions_deletes_original_when_grading_is_unavailable(tmp_path):
+    from scripts.course_polish import WorkflowError
+
+    class NoGradingRead(ExamStudio):
+        def get_grading_settings(self, course_id):
+            raise WorkflowError('permission', '评分配置不可读取。')
+
+    studio = NoGradingRead()
+    studio.find(TRAINING)['child_info']['children'] = []
+    pending = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert pending['status'] == 'needs_question_decision'
+
+    continued = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path,
+                           decide=lambda context: 'continue')
+    resumed = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert continued['exam']['status'] == resumed['exam']['status'] == 'complete'
+    assert continued['exam']['grading_status'] == resumed['exam']['grading_status'] == 'not_required'
+    assert 'grading_before' not in continued['exam'] and 'grading_after' not in continued['exam']
+    assert 'grading_before' not in resumed['exam'] and 'grading_after' not in resumed['exam']
+    assert not studio.exam_created
+    assert studio.find(TRAINING) is None
+    snapshot = json.loads(next(tmp_path.rglob('migration-snapshot.json')).read_text(encoding='utf-8'))
+    assert snapshot['grading'] is None
+
+
 def test_incomplete_questions_continue_preserves_original_and_skips_exam(tmp_path):
     studio = ExamStudio()
     studio.blocks[PROBLEM]['data'] = ''
@@ -509,15 +535,16 @@ def test_final_structure_read_failure_is_unconfirmed_even_without_original_units
     class FinalReadForbidden(ExamStudio):
         def __init__(self):
             super().__init__()
-            self.grading_reads = 0
+            self.fail_final_structure_read = False
             self.delete_vertical(TRAINING)
 
-        def get_grading_settings(self, course_id):
-            self.grading_reads += 1
-            return super().get_grading_settings(course_id)
+        def get_course_publication_structure(self, course_id):
+            result = super().get_course_publication_structure(course_id)
+            self.fail_final_structure_read = True
+            return result
 
         def get_course_structure(self, course_id):
-            if self.grading_reads >= 2:
+            if self.fail_final_structure_read:
                 raise WorkflowError('permission', '最终课程结构权限不足。')
             return super().get_course_structure(course_id)
 
