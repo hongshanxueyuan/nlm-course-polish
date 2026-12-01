@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 from scripts import nlm_course_polish
-from scripts.course_polish import WorkflowError, run_course
-from tests.test_workflow import COURSE, FakeMCP, FakeStudio, PROBLEM, UNIT, URL, analysis_plan
+from scripts.course_polish import WorkflowError, course_identity, run_course
+from tests.test_workflow import COURSE, SECTION, TRAINING, FakeMCP, FakeStudio, PROBLEM, UNIT, URL, analysis_plan
 
 
 def locate(monkeypatch, capsys, root, url):
@@ -147,3 +147,70 @@ def test_concise_outline_rejects_explicit_malformed_children(tmp_path, invalid_c
     assert result['status'] == 'failed'
     assert result['error'] == 'structure_incomplete'
     assert not studio.created
+
+
+class UnknownTrainingChildrenStudio(FakeStudio):
+    def __init__(self):
+        super().__init__()
+        self.delete_calls = []
+
+    def get_course_structure(self, course_id):
+        tree = super().get_course_structure(course_id)
+
+        def hide_training_children(item):
+            if item['id'] == TRAINING:
+                item.pop('child_info', None)
+                item['has_children'] = True
+                return
+            for child in item.get('child_info', {}).get('children', []):
+                hide_training_children(child)
+
+        hide_training_children(tree)
+        return tree
+
+    def delete_vertical(self, locator):
+        self.delete_calls.append(locator)
+
+
+def test_missing_training_child_list_requires_decision_and_continue_preserves_unit(tmp_path):
+    studio = UnknownTrainingChildrenStudio()
+    analyzed = []
+
+    def analyze(source):
+        analyzed.append(source)
+        return analysis_plan(source)
+
+    pending = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analyze, work_root=tmp_path)
+
+    assert pending['status'] == 'needs_question_decision'
+    assert pending['incomplete'] == [TRAINING]
+    assert pending['incomplete_reasons'][TRAINING]['error'] == 'original_unit_structure_incomplete'
+    assert not analyzed and not studio.created and not studio.published and not studio.delete_calls
+    assert studio.find(TRAINING) is not None
+
+    continued = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analyze,
+                           decide=lambda context: 'continue', work_root=tmp_path)
+
+    assert continued['exam']['skipped'] is True
+    assert studio.find(TRAINING) is not None
+    assert not studio.delete_calls
+
+
+def test_delete_refuses_unknown_live_training_children_even_when_snapshot_is_empty(tmp_path):
+    from scripts.exam import _delete_units
+
+    studio = UnknownTrainingChildrenStudio()
+    snapshot = {
+        'studio': {
+            TRAINING: {'id': TRAINING, 'parent': SECTION, 'category': 'vertical',
+                       'name': '在线训战', 'children': []},
+        },
+        'training': [{'id': TRAINING, 'parent': SECTION, 'children': []}],
+        'questions': [],
+    }
+
+    deleted = _delete_units(course_identity(URL), studio, tmp_path, {}, snapshot)
+
+    assert deleted == [{'vertical': TRAINING, 'status': 'unconfirmed', 'reason': '原单元的子组件列表未返回'}]
+    assert not studio.delete_calls
+    assert studio.find(TRAINING) is not None

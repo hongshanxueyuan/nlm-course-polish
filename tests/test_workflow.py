@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from scripts.course_polish import WorkflowError, run_course
+from tests.helpers import learner_vertical_html
 
 
 COURSE = "course-v1:FIRAx+101+20261101"
@@ -94,13 +95,7 @@ class FakeStudio:
         return copy.deepcopy(self.blocks.get(locator, {"id": locator, "metadata": {}}))
 
     def get_learner_block(self, locator):
-        children = self.rendered_children.get(locator, [])
-        html = [f'<div class="xblock xblock-student_view-vertical" data-usage-id="{locator}" data-block-type="vertical">',
-                '<div class="vert-mod">']
-        html.extend(f'<div class="vert vert-{index}" data-id="{child}"></div>'
-                    for index, child in enumerate(children))
-        html.extend(["</div>", "</div>"])
-        return "\n".join(html)
+        return learner_vertical_html(locator, self.rendered_children.get(locator, []))
 
     def create_block(self, parent, category):
         locator = loc(category, f"new{len(self.created) + 1}")

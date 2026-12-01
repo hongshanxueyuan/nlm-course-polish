@@ -9,6 +9,7 @@ import pytest
 from scripts.course_polish import WorkflowError, course_identity, run_course
 from scripts.studio import StudioClient
 from scripts import nlm_course_polish
+from tests.helpers import learner_vertical_html
 from tests.test_studio_protocol import Response, StudioTransport
 from tests.test_workflow import CHAPTER, COURSE, DISCUSSION, PROBLEM, SECTION, FakeMCP, FakeStudio, URL, UNIT, analysis_plan, loc, node
 
@@ -61,15 +62,6 @@ def two_units_plan(analysis):
     result["interactions"].append({**result["interactions"][0], "id": "second-poll", "section": SECTION_2,
                                    "vertical": UNIT_2, "title": "第二节投票"})
     return result
-
-
-def learner_vertical_html(locator, children):
-    items = [f'<div class="xblock xblock-student_view-vertical" data-usage-id="{locator}" data-block-type="vertical">',
-             '<div class="vert-mod">']
-    items.extend(f'<div class="vert vert-{index}" data-id="{child}"></div>'
-                 for index, child in enumerate(children))
-    items.extend(["</div>", "</div>"])
-    return "\n".join(items)
 
 
 def publish_without_interactions(analysis):

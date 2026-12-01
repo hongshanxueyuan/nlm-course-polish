@@ -402,14 +402,29 @@ def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str,
                 incomplete.append(unit["id"])
                 incomplete_reasons[unit["id"]] = {"error": "original_unit_unconfirmed", "reason": "原单元缺失或状态变化，无法确认原题完整性。"}
             continue
+        if not unit["children_known"]:
+            incomplete.append(unit["id"])
+            incomplete_reasons[unit["id"]] = {
+                "error": "original_unit_structure_incomplete",
+                "reason": "Studio 未返回原单元的子组件列表，无法确认原题完整性。",
+            }
+            continue
         start = len(questions)
         pending = list(unit["children"])
         while pending:
             child = pending.pop(0)
+            entry = index[child]
             training_descendants.add(child)
-            pending.extend(index[child]["children"])
-            if index[child]["category"] != "problem":
-                if not index[child]["children"] and index[child]["category"] not in KNOWN_NONQUESTION_TYPES:
+            if entry["category"] in {"chapter", "sequential", "vertical"} and not entry["children_known"]:
+                incomplete.append(child)
+                incomplete_reasons[child] = {
+                    "error": "original_unit_structure_incomplete",
+                    "reason": "Studio 未返回原单元后代的子组件列表，无法确认题目是否完整。",
+                }
+                continue
+            pending.extend(entry["children"])
+            if entry["category"] != "problem":
+                if not entry["children"] and entry["category"] not in KNOWN_NONQUESTION_TYPES:
                     incomplete.append(child)
                     incomplete_reasons[child] = {
                         "error": "unknown_component_type",

@@ -279,6 +279,8 @@ def _unit_matches_snapshot(studio: Any, current: dict[str, dict[str, Any]], snap
         prior, actual = original.get(locator), current.get(locator)
         if not prior or not actual or any(prior.get(k) != actual.get(k) for k in ("id", "parent", "category", "name", "children")):
             return False
+        if actual["category"] in {"chapter", "sequential", "vertical"} and not actual["children_known"]:
+            return False
         pending.extend(prior["children"])
         if prior["category"] == "problem":
             questions = [q for q in snapshot["questions"] if q.get("source_locator") == locator]
@@ -314,6 +316,9 @@ def _delete_units(identity: CourseIdentity, studio: Any, directory: Path, action
                 results.append({'vertical': locator, 'status': 'unconfirmed', 'reason': '原单元缺失且没有可信删除记录'})
             continue
         item = current[locator]
+        if item["category"] == "vertical" and not item["children_known"]:
+            results.append({'vertical': locator, 'status': 'unconfirmed', 'reason': '原单元的子组件列表未返回'})
+            continue
         if (item['category'] != 'vertical' or item['name'].strip() != '在线训战'
                 or item['parent'] != unit['parent'] or item['children'] != unit['children']):
             results.append({'vertical': locator, 'status': 'unconfirmed', 'reason': '原单元结构已变化'})

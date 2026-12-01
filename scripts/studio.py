@@ -314,14 +314,11 @@ class StudioClient:
         self._request("POST", "/xblock/" + path + "/handler/" + handler, parent=parent, data=body,
                       headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
 
-    def _submit_poll_or_survey(self, parent: str, locator: str, category: str, fields: dict[str, Any]) -> None:
-        self._submit_json_handler(parent, locator, category, "studio_submit", fields)
-
     def configure_poll(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
-        self._submit_poll_or_survey(parent, locator, "poll", fields)
+        self._submit_json_handler(parent, locator, "poll", "studio_submit", fields)
 
     def configure_survey(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
-        self._submit_poll_or_survey(parent, locator, "survey", fields)
+        self._submit_json_handler(parent, locator, "survey", "studio_submit", fields)
 
     def configure_discussion(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
         self._submit_json_handler(parent, locator, "discussion", "submit_studio_edits", fields)
