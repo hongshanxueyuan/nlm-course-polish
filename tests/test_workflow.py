@@ -115,22 +115,6 @@ class FakeMCP:
             ]},
         ]}
 
-    def get_course_structure(self, tenant, course_id):
-        def entry(locator, parent, category, name, definition=""):
-            return {"block_location": locator, "category": category, "name": name,
-                    "metadata": json.dumps({"parent": parent}), "definition": json.dumps(definition)}
-
-        return {"course_info_statistics": {"course_id": COURSE, "pc_link": f"https://courses.uat.firacademy.com/courses/{COURSE}/about"},
-                "course_structure": [
-                    entry(ROOT, None, "course", "Course"),
-                    entry(CHAPTER, ROOT, "chapter", "Chapter"),
-                    entry(SECTION, CHAPTER, "sequential", "Lesson"),
-                    entry(UNIT, SECTION, "vertical", "赋能内容"),
-                    entry(TRAINING, SECTION, "vertical", "在线训战"),
-                    entry(PROBLEM, TRAINING, "problem", "原题", "outdated snapshot"),
-                ]}
-
-
 def analysis_plan(analysis):
     return {
         "source_fingerprint": analysis["source_fingerprint"],
@@ -160,8 +144,26 @@ def test_full_course_creates_verifies_orders_and_publishes_one_poll(tmp_path):
     assert result["exam"]["selected"][0]["prompt"] == "What should be checked first?"
     assert result["exam"]["selected"][0]["options"][0]["correct"] is True
     assert result["exam"]["selected"][0]["solution"] == "Start with evidence."
-    assert result["exam"]["selected"][0]["source_reconciliation"] == "studio_content_differs"
+    assert result["exam"]["selected"][0]["source_reconciliation"] == "studio_current"
     assert list(tmp_path.rglob("plan.json")) and list(tmp_path.rglob("source-questions.json"))
+
+
+def test_analysis_uses_live_mcp_and_current_studio_without_offline_structure(tmp_path):
+    class RuntimeOnlyMCP:
+        def get_lms_base(self, tenant):
+            return "https://courses.uat.firacademy.com"
+
+        def get_runtime_course_content(self, tenant, course_id):
+            return FakeMCP().get_runtime_course_content(tenant, course_id)
+
+    result = run_course(URL, mcp=RuntimeOnlyMCP(), studio=FakeStudio(), analyze=None, work_root=tmp_path)
+
+    assert result["status"] == "analysis_required"
+    analysis = json.loads(next(tmp_path.rglob("analysis-input.json")).read_text(encoding="utf-8"))
+    assert analysis["questions"][0]["prompt"] == "What should be checked first?"
+    assert analysis["questions"][0]["options"][0] == {"text": "The customer need", "correct": True}
+    assert any(item["id"] == DISCUSSION and item["saved"]["metadata"]["display_name"] == "已有讨论"
+               for item in analysis["inventory"])
 
 
 def test_unreadable_question_stops_before_analysis_or_writes(tmp_path):

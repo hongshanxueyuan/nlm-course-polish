@@ -61,8 +61,8 @@ class ExamStudio(CoursewideStudio):
     def get_course_publication_structure(self, course_id):
         tree = super().get_course_publication_structure(course_id)
         def add_state(item):
-            if item['category'] == 'sequential' and item['id'] in self.published:
-                item.update(self.published[item['id']])
+            if item['category'] == 'sequential':
+                item.update(self.published.get(item['id'], {'published': False, 'has_changes': True}))
             for child in item.get('child_info', {}).get('children', []):
                 add_state(child)
         add_state(tree)
@@ -90,7 +90,7 @@ def test_course_migrates_original_question_with_one_point_and_preserves_grading(
     assert list(tmp_path.rglob('source-questions.json'))
 
 
-def test_publication_read_accepts_verticals_without_child_details(tmp_path):
+def test_publication_without_child_details_is_unconfirmed(tmp_path):
     class PublicationOutlineStudio(ExamStudio):
         def get_course_publication_structure(self, course_id):
             tree = super().get_course_publication_structure(course_id)
@@ -104,19 +104,60 @@ def test_publication_read_accepts_verticals_without_child_details(tmp_path):
             return tree
     studio = PublicationOutlineStudio()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result['status'] == 'complete'
-    assert all(item['status'] == 'complete' for item in result['publications'])
+    assert result['status'] == 'partial'
+    assert all(item['status'] == 'unconfirmed' for item in result['publications'])
 
 
 def test_completed_exam_and_interaction_resume_without_duplicates(tmp_path):
-    studio = ExamStudio()
+    class CountPublishCalls(ExamStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = []
+
+        def publish_vertical(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_vertical(locator)
+
+        def publish_sequential(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_sequential(locator)
+
+    studio = CountPublishCalls()
     first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    first_publish_calls = list(studio.publish_calls)
     second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
     assert first['status'] == second['status'] == 'complete'
     assert len(studio.exam_created) == 3
     assert len(studio.created) == 1
     assert studio.deleted == [TRAINING]
     assert second['exam']['question_count'] == second['exam']['score'] == 1
+    assert studio.publish_calls == first_publish_calls
+    assert all(item['attempts'] == 0 for item in second['publications'] if item.get('kind') != 'exam')
+    exam_publication = next(item for item in second['publications'] if item.get('kind') == 'exam')
+    assert all(attempts == 0 for attempts in exam_publication['attempts'].values())
+
+
+def test_exam_publication_retries_only_confirmed_failed_section(tmp_path):
+    class SectionPublishFailsOnce(ExamStudio):
+        def __init__(self):
+            super().__init__()
+            self.exam_section_calls = 0
+
+        def publish_sequential(self, locator):
+            if locator in self.exam_created and locator.split('+type@')[1].split('+')[0] == 'sequential':
+                self.exam_section_calls += 1
+                if self.exam_section_calls == 1:
+                    return
+            super().publish_sequential(locator)
+
+    studio = SectionPublishFailsOnce()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    exam_publication = next(item for item in result['publications'] if item.get('kind') == 'exam')
+    assert exam_publication['status'] == 'complete'
+    assert exam_publication['attempts'][exam_publication['vertical']] == 1
+    assert exam_publication['attempts'][exam_publication['section']] == 2
+    assert studio.exam_section_calls == 2
 
 
 @pytest.mark.parametrize('interrupted_category', ['sequential', 'vertical'])
@@ -527,11 +568,6 @@ def test_final_structure_read_failure_is_unconfirmed_even_without_original_units
             data['chapters'][0]['sections'][0]['verticals'] = [v for v in verticals if v['block_location'] != TRAINING]
             return data
 
-        def get_course_structure(self, tenant, course_id):
-            data = super().get_course_structure(tenant, course_id)
-            data['course_structure'] = [b for b in data['course_structure'] if b['block_location'] not in {TRAINING, PROBLEM}]
-            return data
-
     class FinalReadForbidden(ExamStudio):
         def __init__(self):
             super().__init__()
@@ -584,7 +620,7 @@ def test_changed_exam_grader_is_not_overwritten_on_resume(tmp_path):
     assert studio.grader_types[section] == '训战作业'
 
 
-def test_stale_mcp_training_missing_from_studio_requires_choice_without_duplicate_exam(tmp_path):
+def test_live_runtime_training_missing_from_studio_requires_choice_without_duplicate_exam(tmp_path):
     studio = ExamStudio()
     studio.delete_vertical(TRAINING)
     existing = studio.create_exam_block(SUMMARY_CHAPTER, 'sequential', '通关考试')
