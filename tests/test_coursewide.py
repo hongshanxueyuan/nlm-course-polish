@@ -10,7 +10,7 @@ from scripts.course_polish import WorkflowError, course_identity, run_course
 from scripts.studio import StudioClient
 from scripts import nlm_course_polish
 from tests.test_studio_protocol import Response, StudioTransport
-from tests.test_workflow import CHAPTER, COURSE, DISCUSSION, SECTION, FakeMCP, FakeStudio, URL, UNIT, analysis_plan, loc, node
+from tests.test_workflow import CHAPTER, COURSE, DISCUSSION, PROBLEM, SECTION, FakeMCP, FakeStudio, URL, UNIT, analysis_plan, loc, node
 
 
 class CoursewideStudio(FakeStudio):
@@ -70,6 +70,58 @@ def learner_vertical_html(locator, children):
                  for index, child in enumerate(children))
     items.extend(["</div>", "</div>"])
     return "\n".join(items)
+
+
+def publish_without_interactions(analysis):
+    return {
+        "source_fingerprint": analysis["source_fingerprint"],
+        "course_analysis": {"facts": ["原题需要人工核对"], "inferences": [], "sections": [
+            {"section": SECTION, "goal": "核对课程内容", "importance": "重点", "basis": "课程现有教学内容。"},
+        ]},
+        "interactions": [],
+    }
+
+
+class UnknownLiveChildrenStudio(FakeStudio):
+    def __init__(self, *, publish_success_after=None, published_before=None):
+        super().__init__()
+        self.blocks[PROBLEM]["data"] = ""
+        self.publish_success_after = publish_success_after
+        self.publish_calls = 0
+        self.hide_children_after_reorder = False
+        if published_before:
+            self.published[UNIT] = published_before
+
+    def get_course_structure(self, course_id):
+        tree = super().get_course_structure(course_id)
+        if self.hide_children_after_reorder:
+            def hide_target(item):
+                if item["id"] == UNIT:
+                    item.pop("child_info", None)
+                    item["has_children"] = True
+                    return
+                for child in item.get("child_info", {}).get("children", []):
+                    hide_target(child)
+
+            hide_target(tree)
+        return tree
+
+    def reorder_children(self, parent, children):
+        super().reorder_children(parent, children)
+        if parent == UNIT:
+            self.hide_children_after_reorder = True
+
+    def publish_vertical(self, locator):
+        if locator == UNIT:
+            self.publish_calls += 1
+            if self.publish_success_after is None or self.publish_calls < self.publish_success_after:
+                return
+        super().publish_vertical(locator)
+
+
+def run_with_unknown_live_children(tmp_path, studio):
+    return run_course(URL, mcp=FakeMCP(), studio=studio, analyze=publish_without_interactions,
+                      decide=lambda _: "continue", work_root=tmp_path)
 
 
 def test_course_saves_survey_prompt_questions_and_scale(tmp_path):
@@ -526,6 +578,33 @@ def test_confirmed_publish_failure_is_retried_once_and_reconciled(tmp_path):
     assert publication["status"] == "complete"
     assert publication["attempts"] == 2
     assert studio.publish_calls == 2
+
+
+@pytest.mark.parametrize(
+    ("publish_success_after", "expected_status"),
+    [(2, "unconfirmed"), (None, "failed")],
+)
+def test_explicit_publish_failure_retries_once_when_live_children_are_unknown(
+        tmp_path, publish_success_after, expected_status):
+    studio = UnknownLiveChildrenStudio(publish_success_after=publish_success_after)
+
+    result = run_with_unknown_live_children(tmp_path, studio)
+
+    publication = result["publications"][0]
+    assert publication["status"] == expected_status
+    assert publication["attempts"] == 2
+    assert studio.publish_calls == 2
+
+
+def test_successful_publish_flags_with_unknown_live_children_are_unconfirmed_without_retry(tmp_path):
+    studio = UnknownLiveChildrenStudio(published_before={"published": True, "has_changes": False})
+
+    result = run_with_unknown_live_children(tmp_path, studio)
+
+    publication = result["publications"][0]
+    assert publication["status"] == "unconfirmed"
+    assert publication["attempts"] == 0
+    assert studio.publish_calls == 0
 
 
 def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):

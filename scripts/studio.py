@@ -8,7 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-from .course_polish import BLOCK_RE, COURSE_RE, WorkflowError
+from .course_polish import BLOCK_RE, COURSE_RE, CourseIdentity, WorkflowError
 
 
 class _PollEditor(HTMLParser):
@@ -78,7 +78,7 @@ class _DebateEditor(HTMLParser):
 class StudioClient:
     """Narrow Studio reader/writer. Cookie credentials take precedence over account/password."""
 
-    def __init__(self, identity: dict[str, str], *, environ: Any = None,
+    def __init__(self, identity: CourseIdentity, *, environ: Any = None,
                  session_factory: Callable[[], Any] = requests.Session) -> None:
         if any(urlsplit(identity.get(key, "")).scheme != "https" for key in ("studio_base", "lms_base")):
             raise WorkflowError("invalid_course", "Studio 和 LMS 连接必须使用 HTTPS。")
@@ -306,12 +306,16 @@ class StudioClient:
         path = self._locator(locator, "vertical")
         self._request("DELETE", "/xblock/" + path, parent=locator)
 
-    def _submit_poll_or_survey(self, parent: str, locator: str, category: str, fields: dict[str, Any]) -> None:
+    def _submit_json_handler(self, parent: str, locator: str, category: str,
+                             handler: str, fields: dict[str, Any]) -> None:
         self._locator(parent, "vertical")
         path = self._locator(locator, category)
         body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
-        self._request("POST", "/xblock/" + path + "/handler/studio_submit", parent=parent, data=body,
+        self._request("POST", "/xblock/" + path + "/handler/" + handler, parent=parent, data=body,
                       headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+
+    def _submit_poll_or_survey(self, parent: str, locator: str, category: str, fields: dict[str, Any]) -> None:
+        self._submit_json_handler(parent, locator, category, "studio_submit", fields)
 
     def configure_poll(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
         self._submit_poll_or_survey(parent, locator, "poll", fields)
@@ -320,11 +324,7 @@ class StudioClient:
         self._submit_poll_or_survey(parent, locator, "survey", fields)
 
     def configure_discussion(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
-        self._locator(parent, "vertical")
-        path = self._locator(locator, "discussion")
-        body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
-        self._request("POST", "/xblock/" + path + "/handler/submit_studio_edits", parent=parent, data=body,
-                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+        self._submit_json_handler(parent, locator, "discussion", "submit_studio_edits", fields)
 
     def configure_word_cloud(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
         self._locator(parent, "vertical")
@@ -333,11 +333,7 @@ class StudioClient:
                       headers={"X-HTTP-Method-Override": "PUT"}, json={"metadata": fields})
 
     def configure_debate(self, parent: str, locator: str, fields: dict[str, Any]) -> None:
-        self._locator(parent, "vertical")
-        path = self._locator(locator, "debate")
-        body = json.dumps(fields, ensure_ascii=False).encode("utf-8")
-        self._request("POST", "/xblock/" + path + "/handler/save_debate", parent=parent, data=body,
-                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"})
+        self._submit_json_handler(parent, locator, "debate", "save_debate", fields)
 
     def reorder_children(self, parent: str, children: list[str]) -> None:
         path = self._locator(parent, "vertical")

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 
@@ -22,6 +22,13 @@ INTERACTIONS = {"poll", "survey", "discussion", "word_cloud", "debate"}
 INVENTORY_TYPES = INTERACTIONS | {"edx_sga", "problem", "course_satisfaction"}
 KNOWN_NONQUESTION_TYPES = INTERACTIONS | {"html", "video", "audio", "imagesgallery", "edx_sga", "course_satisfaction"}
 QUESTION_MESSAGE = "无法获取原课程的习题组件内容"
+
+
+class CourseIdentity(TypedDict):
+    course_id: str
+    tenant: str
+    studio_base: str
+    lms_base: str
 
 
 class WorkflowError(Exception):
@@ -36,7 +43,7 @@ def _base(scheme: str, host: str, port: int | None) -> str:
     return urlunsplit((scheme, host + (f":{port}" if port and not default else ""), "", "", ""))
 
 
-def course_identity(url: str) -> dict[str, str]:
+def course_identity(url: str) -> CourseIdentity:
     parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise WorkflowError("invalid_course", "课程地址无效，或包含不允许的凭据。")
@@ -404,6 +411,10 @@ def _collect(identity: dict[str, str], mcp: Any, studio: Any, records: dict[str,
             if index[child]["category"] != "problem":
                 if not index[child]["children"] and index[child]["category"] not in KNOWN_NONQUESTION_TYPES:
                     incomplete.append(child)
+                    incomplete_reasons[child] = {
+                        "error": "unknown_component_type",
+                        "reason": "未知组件类型，无法确认是否包含题目内容。",
+                    }
                 continue
             try:
                 block = studio.get_block(child)
@@ -419,8 +430,19 @@ def _collect(identity: dict[str, str], mcp: Any, studio: Any, records: dict[str,
                 incomplete.append(child)
                 incomplete_reasons[child] = {"error": "component_read", "reason": "原习题组件无法读取。"}
                 continue
-            if not isinstance(block, dict) or block.get("id", child) != child:
+            if not isinstance(block, dict):
                 incomplete.append(child)
+                incomplete_reasons[child] = {
+                    "error": "component_response",
+                    "reason": "Studio 原题组件响应格式无法识别。",
+                }
+                continue
+            if block.get("id", child) != child:
+                incomplete.append(child)
+                incomplete_reasons[child] = {
+                    "error": "component_locator",
+                    "reason": "Studio 返回的组件 locator 与请求不一致。",
+                }
                 continue
             try:
                 for question in _question_records(block, child, unit["id"]):
@@ -1018,9 +1040,9 @@ def _training_unit_report(identity: dict[str, str], studio: Any, units: list[dic
 def _published_target_status(live: dict[str, dict[str, Any]], published: dict[str, dict[str, Any]],
                              locator: str, rendered_children: list[str] | None = None) -> str:
     saved = live.get(locator)
-    if not saved or not saved["children_known"]:
+    if not saved:
         return "unconfirmed"
-    if (saved["category"] == "vertical" and rendered_children is not None
+    if (saved["category"] == "vertical" and saved["children_known"] and rendered_children is not None
             and rendered_children != saved["children"]):
         return "failed"
     expected_parent_id = saved["parent"]
@@ -1049,6 +1071,8 @@ def _published_target_status(live: dict[str, dict[str, Any]], published: dict[st
     if flags_failed:
         return "failed"
     if not flags_complete:
+        return "unconfirmed"
+    if not saved["children_known"]:
         return "unconfirmed"
     if saved["category"] == "vertical":
         return "complete" if rendered_children is not None else "unconfirmed"
@@ -1100,10 +1124,11 @@ def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, d
     states, read_errors = read_states(published)
     if all(state == "complete" for state in states.values()):
         return {"status": "complete", "attempts": attempts}
-    if any(not live.get(locator) or not live[locator]["children_known"] for locator in publishers):
+    pending = [locator for locator, state in states.items() if state == "failed"]
+    if (not pending and any(not live.get(locator) or not live[locator]["children_known"]
+                            for locator in publishers)):
         return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
                                         "reason": "Studio 当前大纲未返回可核对的组件子级"}, read_errors)
-    pending = [locator for locator, state in states.items() if state == "failed"]
     if not pending:
         return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
                                         "reason": "发布状态或学员端组件顺序无法确认"}, read_errors)

@@ -368,6 +368,34 @@ def test_unreadable_training_container_is_not_treated_as_zero_questions(tmp_path
     assert result["status"] == "needs_question_decision"
     assert result["no_questions"] is False
     assert result["incomplete"] == [unknown]
+    assert result["incomplete_reasons"][unknown] == {
+        "error": "unknown_component_type",
+        "reason": "未知组件类型，无法确认是否包含题目内容。",
+    }
+    assert not studio.created and not studio.published
+
+
+@pytest.mark.parametrize(
+    ("response", "error", "reason"),
+    [
+        ([], "component_response", "Studio 原题组件响应格式无法识别。"),
+        ({"id": loc("problem", "different"), "data": QUESTION_XML},
+         "component_locator", "Studio 返回的组件 locator 与请求不一致。"),
+    ],
+)
+def test_question_gate_reports_unreadable_studio_component_response(tmp_path, response, error, reason):
+    class InvalidQuestionResponse(FakeStudio):
+        def get_block(self, locator):
+            if locator == PROBLEM:
+                return response
+            return super().get_block(locator)
+
+    studio = InvalidQuestionResponse()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert result["status"] == "needs_question_decision"
+    assert result["incomplete"] == [PROBLEM]
+    assert result["incomplete_reasons"][PROBLEM] == {"error": error, "reason": reason}
     assert not studio.created and not studio.published
 
 
