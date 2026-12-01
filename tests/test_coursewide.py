@@ -495,6 +495,117 @@ def test_failed_component_retries_after_other_units_and_both_are_published(tmp_p
     assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
 
 
+def test_confirmed_publish_failure_is_retried_once_and_reconciled(tmp_path):
+    class PublishSucceedsSecondTime(TwoUnitsStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+
+        def publish_vertical(self, locator):
+            if locator == UNIT:
+                self.publish_calls += 1
+                if self.publish_calls == 1:
+                    return
+            super().publish_vertical(locator)
+
+    studio = PublishSucceedsSecondTime()
+    result = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    assert publication["status"] == "complete"
+    assert publication["attempts"] == 2
+    assert studio.publish_calls == 2
+
+
+def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
+    class CountPublications(TwoUnitsStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = []
+
+        def publish_vertical(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_vertical(locator)
+
+    studio = CountPublications()
+    first = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+    first_calls = list(studio.publish_calls)
+    second = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    assert first["status"] == "partial"
+    assert first_calls == [UNIT, UNIT_2]
+    assert studio.publish_calls == first_calls
+    assert all(entry["attempts"] == 0 for entry in second["publications"])
+
+
+def test_publish_retries_when_readback_confirms_child_order_mismatch(tmp_path):
+    class WrongPublishedOrderOnce(TwoUnitsStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+            self.wrong_order = False
+
+        def publish_vertical(self, locator):
+            if locator == UNIT:
+                self.publish_calls += 1
+            super().publish_vertical(locator)
+            if locator == UNIT and self.publish_calls == 1:
+                self.wrong_order = True
+            elif locator == UNIT and self.publish_calls == 2:
+                self.wrong_order = False
+
+        def get_course_publication_structure(self, course_id):
+            tree = super().get_course_publication_structure(course_id)
+            if self.wrong_order:
+                def swap_children(item):
+                    if item["id"] == UNIT:
+                        item["child_info"]["children"].reverse()
+                    for child in item.get("child_info", {}).get("children", []):
+                        swap_children(child)
+                swap_children(tree)
+            return tree
+
+    studio = WrongPublishedOrderOnce()
+    result = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    assert publication["status"] == "complete"
+    assert publication["attempts"] == 2
+    assert studio.publish_calls == 2
+
+
+def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without_publish(tmp_path):
+    class TruncatedPublicationTree(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = []
+
+        def get_course_publication_structure(self, course_id):
+            tree = super().get_course_publication_structure(course_id)
+
+            def truncate_parent(item):
+                if item["id"] == SECTION:
+                    item.pop("child_info", None)
+                    item["has_children"] = True
+                    return
+                for child in item.get("child_info", {}).get("children", []):
+                    truncate_parent(child)
+
+            truncate_parent(tree)
+            return tree
+
+        def publish_vertical(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_vertical(locator)
+
+    studio = TruncatedPublicationTree()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert result["publications"][0]["status"] == "unconfirmed"
+    assert result["publications"][0]["attempts"] == 0
+    assert studio.publish_calls == []
+
+
 def test_still_failing_component_is_reported_and_its_unit_is_published(tmp_path):
     class PersistentlyFailing(TwoUnitsStudio):
         def configure_poll(self, parent, locator, fields):
@@ -515,18 +626,50 @@ def test_unconfirmed_publication_does_not_block_other_units(tmp_path):
     class PublicationReadFailure(TwoUnitsStudio):
         reads = 0
 
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = []
+
         def get_course_publication_structure(self, course_id):
             self.reads += 1
             if self.reads == 1:
                 raise WorkflowError("network", "发布状态回读失败")
             return super().get_course_publication_structure(course_id)
 
+        def publish_vertical(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_vertical(locator)
+
     studio = PublicationReadFailure()
     result = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
 
     assert result["status"] == "partial"
     assert [entry["status"] for entry in result["publications"]] == ["unconfirmed", "complete"]
-    assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
+    assert UNIT not in studio.published and studio.published[UNIT_2]["published"]
+    assert studio.publish_calls == [UNIT_2]
+
+
+def test_publish_readback_failure_is_unconfirmed_without_retry(tmp_path):
+    class ReadFailsAfterPublish(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+
+        def get_course_publication_structure(self, course_id):
+            if self.publish_calls:
+                raise WorkflowError("network", "发布状态回读失败")
+            return super().get_course_publication_structure(course_id)
+
+        def publish_vertical(self, locator):
+            self.publish_calls += 1
+            super().publish_vertical(locator)
+
+    studio = ReadFailsAfterPublish()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert result["publications"][0]["status"] == "unconfirmed"
+    assert result["publications"][0]["attempts"] == 1
+    assert studio.publish_calls == 1
 
 
 def test_publication_permission_failure_is_reported_and_other_unit_is_published(tmp_path):

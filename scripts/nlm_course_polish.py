@@ -34,9 +34,6 @@ class FileMCP:
     def get_runtime_course_content(self, tenant: str, course_id: str) -> Any:
         return self._read("mcp-runtime.json")
 
-    def get_course_structure(self, tenant: str, course_id: str) -> Any:
-        return self._read("mcp-structure.json")
-
 
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="分析和发布课程互动")
@@ -58,7 +55,7 @@ def main() -> int:
         if args.action == "locate":
             directory.mkdir(parents=True, exist_ok=True)
             result = {"identity": identity, "work_dir": str(directory),
-                      "mcp_files": ["mcp-lms-base.json", "mcp-runtime.json", "mcp-structure.json"]}
+                      "mcp_files": ["mcp-lms-base.json", "mcp-runtime.json"]}
         else:
             studio = StudioClient(identity)
             if args.plan:
