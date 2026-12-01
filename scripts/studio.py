@@ -197,6 +197,19 @@ class StudioClient:
         self._course(course_id)
         return self._request("GET", "/course/" + course_id)
 
+    def get_learner_block(self, locator: str) -> str:
+        path = self._locator(locator, "vertical")
+        response = self._send(
+            "GET",
+            self.identity["lms_base"] + "/xblock/" + path,
+            headers={"Accept": "text/html,application/xhtml+xml"},
+        )
+        self._check(response, "读取学员版单元")
+        body = getattr(response, "text", None)
+        if not isinstance(body, str):
+            raise WorkflowError("studio_error", "学员版单元返回的数据格式无效。")
+        return body
+
     def get_grading_settings(self, course_id: str) -> Any:
         self._course(course_id)
         return self._request("GET", "/settings/grading/" + course_id)

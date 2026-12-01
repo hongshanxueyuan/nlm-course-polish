@@ -143,7 +143,7 @@ def _course_dir(root: Path, identity: dict[str, str]) -> Path:
     return current
 
 
-def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
+def _children(node: dict[str, Any], *, publication: bool = False) -> list[dict[str, Any]]:
     if "has_children" in node and type(node["has_children"]) is not bool:
         raise WorkflowError("structure_incomplete", "Studio 课程结构的子组件标志无效。")
     if "child_info" in node:
@@ -154,6 +154,8 @@ def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
     elif "children" in node:
         children = node["children"]
     else:
+        if publication and node.get("category") == "vertical":
+            return []
         if node.get("category") in {"course", "chapter", "sequential", "vertical"} and node.get("has_children") is not True:
             raise WorkflowError("structure_incomplete", "Studio 课程结构的空容器无法确认。")
         # Studio concise outlines omit child_info for containers whose child list is empty.
@@ -177,7 +179,7 @@ def _index_tree(tree: Any, course_id: str, *, publication: bool = False) -> dict
         category = str(node.get("category") or "").lower()
         if not match or match.groups()[:3] != expected_parts or match.group(4) != category or locator in index:
             raise WorkflowError("structure_incomplete", "Studio 组件定位无效、重复或不属于目标课程。")
-        children = _children(node)
+        children = _children(node, publication=publication)
         children_known = ("child_info" in node or "children" in node or node.get("has_children") is False)
         index[locator] = {"id": locator, "parent": parent, "category": category,
                           "name": str(node.get("display_name") or node.get("name") or ""),
@@ -479,35 +481,16 @@ def _plan(analysis: dict[str, Any], plan: Any, skip_exam: bool) -> tuple[list[di
         raise WorkflowError("invalid_plan", "教学方案缺少互动列表。")
     ids = set()
     for interaction in interactions:
-        if not isinstance(interaction, dict) or interaction.get("type") not in {"voting", "survey", "discussion", "word_cloud", "debate"}:
+        kind = interaction.get("type") if isinstance(interaction, dict) else None
+        definition = INTERACTION_DEFINITIONS.get(kind) if isinstance(kind, str) else None
+        if not isinstance(interaction, dict) or definition is None:
             raise WorkflowError("invalid_plan", "互动类型不受支持。")
         item_id = interaction.get("id")
         if not isinstance(item_id, str) or not item_id or item_id in ids:
             raise WorkflowError("invalid_plan", "互动标识缺失或重复。")
         ids.add(item_id)
-        answers = interaction.get("answers")
         common = all(isinstance(interaction.get(k), str) and interaction[k].strip() for k in ("title", "section", "vertical", "basis"))
-        valid_answers = isinstance(answers, list) and len(answers) >= 2 and all(isinstance(a, str) and a.strip() for a in answers)
-        if interaction["type"] == "voting":
-            low, high = interaction.get("min_selections"), interaction.get("max_selections")
-            valid = (isinstance(interaction.get("question"), str) and interaction["question"].strip()
-                     and valid_answers and type(low) is int and type(high) is int and 1 <= low <= high <= len(answers))
-        elif interaction["type"] == "survey":
-            questions = interaction.get("questions")
-            valid = (isinstance(interaction.get("prompt"), str) and interaction["prompt"].strip()
-                     and valid_answers and len(answers) in {3, 5} and isinstance(questions, list) and bool(questions)
-                     and all(isinstance(q, str) and q.strip() for q in questions))
-        elif interaction["type"] == "discussion":
-            valid = isinstance(interaction.get("question"), str) and bool(interaction["question"].strip())
-        elif interaction["type"] == "word_cloud":
-            inputs = interaction.get("num_inputs")
-            valid = (isinstance(interaction.get("instructions"), str) and bool(interaction["instructions"].strip())
-                     and type(inputs) is int and 1 <= inputs <= 3)
-        else:
-            valid = all(isinstance(interaction.get(k), str) and interaction[k].strip()
-                        for k in ("scenario", "boundary", "positive_title", "positive_description",
-                                  "negative_title", "negative_description"))
-        if not common or not valid:
+        if not common or not definition["validate"](interaction):
             raise WorkflowError("invalid_plan", "互动文案、题项、选项或范围不完整。")
     if skip_exam:
         return interactions, {"selected": [], "excluded": [], "skipped": True,
@@ -618,6 +601,95 @@ def _visible_text(value: str) -> str:
     return " ".join(" ".join(parser.parts).split())
 
 
+class _RenderedVertical(HTMLParser):
+    VOID_ELEMENTS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+                     "param", "source", "track", "wbr"}
+
+    def __init__(self, locator: str, course_id: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.locator = locator
+        self.course_parts = COURSE_RE.fullmatch(course_id).groups()
+        self.root_count = 0
+        self.root_closed = 0
+        self.vert_mod_count = 0
+        self.vert_mod_closed = 0
+        self.children: list[str] = []
+        self.child_positions: set[int] = set()
+        self.incomplete = False
+        self.stack: list[tuple[str, bool, str | None]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        fields = dict(attrs)
+        classes = set((fields.get("class") or "").split())
+        parent_role = self.stack[-1][2] if self.stack else None
+        is_root = (fields.get("data-usage-id") == self.locator
+                   and (fields.get("data-block-type") == "vertical"
+                        or "xblock-student_view-vertical" in classes))
+        if is_root:
+            self.root_count += 1
+        role = None
+        if parent_role == "root" and tag.lower() == "div" and "vert-mod" in classes:
+            self.vert_mod_count += 1
+            if self.vert_mod_count != 1:
+                self.incomplete = True
+            role = "vert_mod"
+        elif (parent_role == "vert_mod" and tag.lower() == "div"
+              and ("vert" in classes or any(name.startswith("vert-") for name in classes))):
+            numbered = [name for name in classes if re.fullmatch(r"vert-\d+", name)]
+            if "vert" not in classes or len(numbered) != 1:
+                self.incomplete = True
+            else:
+                position = int(numbered[0].removeprefix("vert-"))
+                child = fields.get("data-id")
+                match = BLOCK_RE.fullmatch(child or "")
+                if (not match or match.groups()[:3] != self.course_parts or child in self.children
+                        or position in self.child_positions):
+                    self.incomplete = True
+                else:
+                    self.children.append(child)
+                    self.child_positions.add(position)
+        if is_root:
+            role = "root"
+        if tag.lower() not in self.VOID_ELEMENTS:
+            self.stack.append((tag.lower(), is_root, role))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if tag.lower() not in self.VOID_ELEMENTS:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                closing = self.stack[index:]
+                self.root_closed += sum(1 for _, _, role in closing if role == "root")
+                self.vert_mod_closed += sum(1 for _, _, role in closing if role == "vert_mod")
+                del self.stack[index:]
+                return
+
+
+def _rendered_children(studio: Any, identity: dict[str, str], locator: str) -> tuple[list[str] | None, dict[str, str] | None]:
+    try:
+        markup = studio.get_learner_block(locator)
+    except WorkflowError as exc:
+        return None, {"error": exc.code, "reason": exc.message}
+    except Exception:
+        return None, {"error": "studio_error", "reason": "学员端单元内容回读失败。"}
+    if not isinstance(markup, str) or not markup.strip():
+        return None, {"reason": "学员端单元响应为空。"}
+    parser = _RenderedVertical(locator, identity["course_id"])
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception:
+        return None, {"reason": "学员端单元 HTML 无法完整解析。"}
+    if (parser.incomplete or parser.root_count != 1 or parser.root_closed != 1
+            or parser.vert_mod_count != 1 or parser.vert_mod_closed != 1):
+        return None, {"reason": "学员端单元 HTML 结构不完整。"}
+    return parser.children, None
+
+
 def _debate_fields(item: dict[str, Any]) -> dict[str, Any]:
     return {"display_name": item["title"],
             "debate_title": f"<p>{escape(item['scenario'])}</p><p>{escape(item['boundary'])}</p>",
@@ -636,19 +708,69 @@ def _debate_matches(block: Any, expected: dict[str, Any]) -> bool:
                                                        "negative_title", "negative_description"))
 
 
+def _valid_answers(item: dict[str, Any], counts: set[int] | None = None) -> bool:
+    answers = item.get("answers")
+    return (isinstance(answers, list) and len(answers) >= 2
+            and all(isinstance(answer, str) and answer.strip() for answer in answers)
+            and (counts is None or len(answers) in counts))
+
+
+def _valid_voting(item: dict[str, Any]) -> bool:
+    low, high = item.get("min_selections"), item.get("max_selections")
+    answers = item.get("answers")
+    return (isinstance(item.get("question"), str) and bool(item["question"].strip())
+            and _valid_answers(item) and type(low) is int and type(high) is int
+            and 1 <= low <= high <= len(answers))
+
+
+def _valid_survey(item: dict[str, Any]) -> bool:
+    questions = item.get("questions")
+    return (isinstance(item.get("prompt"), str) and bool(item["prompt"].strip())
+            and _valid_answers(item, {3, 5}) and isinstance(questions, list) and bool(questions)
+            and all(isinstance(question, str) and question.strip() for question in questions))
+
+
+def _valid_discussion(item: dict[str, Any]) -> bool:
+    return isinstance(item.get("question"), str) and bool(item["question"].strip())
+
+
+def _valid_word_cloud(item: dict[str, Any]) -> bool:
+    inputs = item.get("num_inputs")
+    return (isinstance(item.get("instructions"), str) and bool(item["instructions"].strip())
+            and type(inputs) is int and 1 <= inputs <= 3)
+
+
+def _valid_debate(item: dict[str, Any]) -> bool:
+    return all(isinstance(item.get(key), str) and item[key].strip()
+               for key in ("scenario", "boundary", "positive_title", "positive_description",
+                           "negative_title", "negative_description"))
+
+
+INTERACTION_DEFINITIONS = {
+    "voting": {"category": "poll", "validate": _valid_voting, "fields": _poll_fields,
+               "matches": _poll_matches,
+               "signature_keys": ("question", "answers", "min_selections", "max_selections")},
+    "survey": {"category": "survey", "validate": _valid_survey, "fields": _survey_fields,
+               "matches": _survey_matches, "signature_keys": ("prompt", "questions", "answers")},
+    "discussion": {"category": "discussion", "validate": _valid_discussion, "fields": _discussion_fields,
+                   "matches": _discussion_matches, "signature_keys": ("question",)},
+    "word_cloud": {"category": "word_cloud", "validate": _valid_word_cloud, "fields": _word_cloud_fields,
+                   "matches": _word_cloud_matches, "signature_keys": ("instructions", "num_inputs")},
+    "debate": {"category": "debate", "validate": _valid_debate, "fields": _debate_fields,
+               "matches": _debate_matches,
+               "signature_keys": ("scenario", "boundary", "positive_title", "positive_description",
+                                  "negative_title", "negative_description")},
+}
+
+
 def _record(path: Path, records: dict[str, Any], key: str, value: dict[str, Any]) -> None:
     records[key] = value
     _atomic_json(path, records)
 
 
 def _interaction_spec(item: dict[str, Any]) -> tuple[str, dict[str, Any], Any]:
-    kind = item["type"]
-    category = {"voting": "poll", "survey": "survey", "discussion": "discussion", "word_cloud": "word_cloud", "debate": "debate"}[kind]
-    expected = {"voting": _poll_fields, "survey": _survey_fields, "discussion": _discussion_fields,
-                "word_cloud": _word_cloud_fields, "debate": _debate_fields}[kind](item)
-    matches = {"voting": _poll_matches, "survey": _survey_matches, "discussion": _discussion_matches,
-               "word_cloud": _word_cloud_matches, "debate": _debate_matches}[kind]
-    return category, expected, matches
+    definition = INTERACTION_DEFINITIONS[item["type"]]
+    return definition["category"], definition["fields"](item), definition["matches"]
 
 
 def _validate_resume(interactions: list[dict[str, Any]], previous_plan: Any, records: dict[str, Any]) -> None:
@@ -663,10 +785,7 @@ def _validate_resume(interactions: list[dict[str, Any]], previous_plan: Any, rec
     signatures = set()
     for item in interactions:
         kind = item["type"]
-        keys = {"voting": ("question", "answers", "min_selections", "max_selections"),
-                "survey": ("prompt", "questions", "answers"), "discussion": ("question",),
-                "word_cloud": ("instructions", "num_inputs"),
-                "debate": ("scenario", "boundary", "positive_title", "positive_description", "negative_title", "negative_description")}[kind]
+        keys = INTERACTION_DEFINITIONS[kind]["signature_keys"]
         signature = json.dumps({"vertical": item["vertical"], "type": kind, "content": {key: item[key] for key in keys}},
                                ensure_ascii=False, sort_keys=True)
         if signature in signatures:
@@ -897,10 +1016,13 @@ def _training_unit_report(identity: dict[str, str], studio: Any, units: list[dic
 
 
 def _published_target_status(live: dict[str, dict[str, Any]], published: dict[str, dict[str, Any]],
-                             locator: str) -> str:
+                             locator: str, rendered_children: list[str] | None = None) -> str:
     saved = live.get(locator)
     if not saved or not saved["children_known"]:
         return "unconfirmed"
+    if (saved["category"] == "vertical" and rendered_children is not None
+            and rendered_children != saved["children"]):
+        return "failed"
     expected_parent_id = saved["parent"]
     live_parent = live.get(expected_parent_id)
     if (not live_parent or not live_parent["children_known"]
@@ -922,13 +1044,17 @@ def _published_target_status(live: dict[str, dict[str, Any]], published: dict[st
         return "failed" if expected_parent_omits_target() else "unconfirmed"
     if public["category"] != saved["category"]:
         return "unconfirmed"
-    if public.get("published") is False or public.get("has_changes") is True:
+    flags_failed = public.get("published") is False or public.get("has_changes") is True
+    flags_complete = public.get("published") is True and public.get("has_changes") is False
+    if flags_failed:
         return "failed"
-    if public.get("published") is not True or public.get("has_changes") is not False:
+    if not flags_complete:
         return "unconfirmed"
-    if not public["children_known"]:
-        return "unconfirmed"
-    return "complete" if public["children"] == saved["children"] else "failed"
+    if saved["category"] == "vertical":
+        return "complete" if rendered_children is not None else "unconfirmed"
+    if saved["category"] == "sequential" and public["children_known"]:
+        return "complete" if public["children"] == saved["children"] else "failed"
+    return "complete"
 
 
 def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, dict[str, Any]],
@@ -940,6 +1066,29 @@ def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, d
         return _index_tree(studio.get_course_publication_structure(identity["course_id"]),
                            identity["course_id"], publication=True)
 
+    def read_states(published: dict[str, dict[str, Any]]) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+        states = {}
+        read_errors = {}
+        for locator in publishers:
+            saved = live.get(locator)
+            if saved and saved["category"] == "vertical":
+                rendered, read_error = _rendered_children(studio, identity, locator)
+                if read_error:
+                    read_errors[locator] = read_error
+            else:
+                rendered = None
+            states[locator] = _published_target_status(live, published, locator, rendered)
+        return states, read_errors
+
+    def result_with_read_errors(result: dict[str, Any], read_errors: dict[str, dict[str, str]]) -> dict[str, Any]:
+        if (len(read_errors) == 1 and result.get("status") == "unconfirmed"
+                and not result.get("error") and not result.get("errors")):
+            result.update(next(iter(read_errors.values())))
+        elif read_errors:
+            errors = result.get("errors")
+            result["errors"] = {**(errors if isinstance(errors, dict) else {}), **read_errors}
+        return result
+
     try:
         published = read_publication()
     except Exception as exc:
@@ -948,19 +1097,16 @@ def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, d
             result.update({"error": exc.code, "reason": exc.message})
         return result
 
-    states = {locator: _published_target_status(live, published, locator) for locator in publishers}
+    states, read_errors = read_states(published)
     if all(state == "complete" for state in states.values()):
         return {"status": "complete", "attempts": attempts}
     if any(not live.get(locator) or not live[locator]["children_known"] for locator in publishers):
-        return {"status": "unconfirmed", "attempts": attempts,
-                "reason": "Studio 当前大纲未返回可核对的组件子级"}
-    if any(state == "unconfirmed" for state in states.values()):
-        return {"status": "unconfirmed", "attempts": attempts,
-                "reason": "Studio 发布树未返回可核对的发布标记或组件子级"}
+        return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
+                                        "reason": "Studio 当前大纲未返回可核对的组件子级"}, read_errors)
     pending = [locator for locator, state in states.items() if state == "failed"]
     if not pending:
-        return {"status": "unconfirmed", "attempts": attempts,
-                "reason": "Studio 发布树未返回可核对的发布标记或组件子级"}
+        return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
+                                        "reason": "发布状态或学员端组件顺序无法确认"}, read_errors)
 
     while pending:
         for locator in pending:
@@ -978,7 +1124,7 @@ def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, d
                 result.update({"error": exc.code, "reason": exc.message})
             return result
 
-        states = {locator: _published_target_status(live, published, locator) for locator in publishers}
+        states, read_errors = read_states(published)
         if all(state == "complete" for state in states.values()):
             return {"status": "complete", "attempts": attempts}
 
@@ -1002,7 +1148,7 @@ def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, d
                 result["errors"] = {locator: {"error": error.code, "reason": error.message}
                                     if isinstance(error, WorkflowError) else {"reason": "发布请求失败"}
                                     for locator, error in final_errors.items()}
-            return result
+            return result_with_read_errors(result, read_errors)
 
     return {"status": "unconfirmed", "attempts": attempts, "reason": "发布状态无法确认"}
 

@@ -4,6 +4,8 @@ import json
 import sys
 from urllib.parse import unquote, urlsplit
 
+import pytest
+
 from scripts.course_polish import WorkflowError, course_identity, run_course
 from scripts.studio import StudioClient
 from scripts import nlm_course_polish
@@ -59,6 +61,15 @@ def two_units_plan(analysis):
     result["interactions"].append({**result["interactions"][0], "id": "second-poll", "section": SECTION_2,
                                    "vertical": UNIT_2, "title": "第二节投票"})
     return result
+
+
+def learner_vertical_html(locator, children):
+    items = [f'<div class="xblock xblock-student_view-vertical" data-usage-id="{locator}" data-block-type="vertical">',
+             '<div class="vert-mod">']
+    items.extend(f'<div class="vert vert-{index}" data-id="{child}"></div>'
+                 for index, child in enumerate(children))
+    items.extend(["</div>", "</div>"])
+    return "\n".join(items)
 
 
 def test_course_saves_survey_prompt_questions_and_scale(tmp_path):
@@ -527,6 +538,10 @@ def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
             self.publish_calls.append(locator)
             super().publish_vertical(locator)
 
+        def get_learner_block(self, locator):
+            children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
+            return learner_vertical_html(locator, children)
+
     studio = CountPublications()
     first = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
     first_calls = list(studio.publish_calls)
@@ -538,40 +553,149 @@ def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
     assert all(entry["attempts"] == 0 for entry in second["publications"])
 
 
-def test_publish_retries_when_readback_confirms_child_order_mismatch(tmp_path):
-    class WrongPublishedOrderOnce(TwoUnitsStudio):
+@pytest.mark.parametrize("readback_issue", ["missing", "order"])
+def test_publish_retries_when_readback_confirms_child_mismatch(tmp_path, readback_issue):
+    class WrongLearnerOrderOnce(FakeStudio):
         def __init__(self):
             super().__init__()
             self.publish_calls = 0
-            self.wrong_order = False
+
+        def get_learner_block(self, locator):
+            children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
+            if locator == UNIT and self.publish_calls == 1:
+                if readback_issue == "missing":
+                    children.pop(0)
+                else:
+                    children.reverse()
+            return learner_vertical_html(locator, children)
 
         def publish_vertical(self, locator):
             if locator == UNIT:
                 self.publish_calls += 1
             super().publish_vertical(locator)
-            if locator == UNIT and self.publish_calls == 1:
-                self.wrong_order = True
-            elif locator == UNIT and self.publish_calls == 2:
-                self.wrong_order = False
 
-        def get_course_publication_structure(self, course_id):
-            tree = super().get_course_publication_structure(course_id)
-            if self.wrong_order:
-                def swap_children(item):
-                    if item["id"] == UNIT:
-                        item["child_info"]["children"].reverse()
-                    for child in item.get("child_info", {}).get("children", []):
-                        swap_children(child)
-                swap_children(tree)
-            return tree
-
-    studio = WrongPublishedOrderOnce()
-    result = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+    studio = WrongLearnerOrderOnce()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
     publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
     assert publication["status"] == "complete"
     assert publication["attempts"] == 2
     assert studio.publish_calls == 2
+
+
+def test_learner_read_timeout_after_publish_is_unconfirmed_without_retry(tmp_path):
+    class LearnerReadTimesOut(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+
+        def get_learner_block(self, locator):
+            if self.publish_calls:
+                raise WorkflowError("timeout", "学员端单元回读超时。")
+            children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
+            return learner_vertical_html(locator, children)
+
+        def publish_vertical(self, locator):
+            self.publish_calls += 1
+            super().publish_vertical(locator)
+
+    studio = LearnerReadTimesOut()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    assert publication["status"] == "unconfirmed"
+    assert publication["attempts"] == 1
+    assert publication["error"] == "timeout"
+    assert publication["reason"] == "学员端单元回读超时。"
+    assert studio.publish_calls == 1
+
+
+def test_explicit_studio_failure_retries_once_when_learner_read_is_uncertain(tmp_path):
+    class PublishStillPendingOnce(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+
+        def get_learner_block(self, locator):
+            if self.publish_calls == 1:
+                raise WorkflowError("timeout", "学员端单元回读超时。")
+            return super().get_learner_block(locator)
+
+        def publish_vertical(self, locator):
+            self.publish_calls += 1
+            if self.publish_calls == 1:
+                return
+            super().publish_vertical(locator)
+
+    studio = PublishStillPendingOnce()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    assert publication["status"] == "complete"
+    assert publication["attempts"] == 2
+    assert studio.publish_calls == 2
+
+
+def test_nested_vert_markup_is_not_counted_as_a_direct_child(tmp_path):
+    class NestedChildMarkup(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+
+        def get_learner_block(self, locator):
+            children = self.rendered_children.get(locator, [])
+            markup = learner_vertical_html(locator, children)
+            if self.publish_calls and children:
+                nested = loc("html", "nested-rendered-content")
+                wrapper = f'data-id="{children[0]}"></div>'
+                markup = markup.replace(
+                    wrapper,
+                    f'data-id="{children[0]}"><div class="vert vert-99" data-id="{nested}"></div></div>',
+                    1,
+                )
+            return markup
+
+        def publish_vertical(self, locator):
+            self.publish_calls += 1
+            super().publish_vertical(locator)
+
+    studio = NestedChildMarkup()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    assert publication["status"] == "complete"
+    assert publication["attempts"] == 1
+    assert studio.publish_calls == 1
+
+
+@pytest.mark.parametrize("response_issue", ["duplicate", "empty"])
+def test_empty_or_duplicate_learner_response_is_unconfirmed_without_retry(tmp_path, response_issue):
+    class DuplicateChildMarkup(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.publish_calls = 0
+
+        def get_learner_block(self, locator):
+            if self.publish_calls and response_issue == "empty":
+                return ""
+            children = self.rendered_children.get(locator, [])
+            if self.publish_calls and response_issue == "duplicate" and children:
+                children = [*children, children[0]]
+            return learner_vertical_html(locator, children)
+
+        def publish_vertical(self, locator):
+            self.publish_calls += 1
+            super().publish_vertical(locator)
+
+    studio = DuplicateChildMarkup()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    assert publication["status"] == "unconfirmed"
+    assert publication["attempts"] == 1
+    expected_reason = "响应为空" if response_issue == "empty" else "结构不完整"
+    assert expected_reason in publication["reason"]
+    assert studio.publish_calls == 1
 
 
 def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without_publish(tmp_path):
@@ -597,6 +721,10 @@ def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without
         def publish_vertical(self, locator):
             self.publish_calls.append(locator)
             super().publish_vertical(locator)
+
+        def get_learner_block(self, locator):
+            children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
+            return learner_vertical_html(locator, children)
 
     studio = TruncatedPublicationTree()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)

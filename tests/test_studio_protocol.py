@@ -7,15 +7,15 @@ from urllib.parse import unquote, urlsplit
 from scripts.course_polish import course_identity, run_course
 from scripts.studio import StudioClient
 from tests.test_workflow import (
-    COURSE, URL, UNIT, FakeMCP, FakeStudio, analysis_plan,
+    COURSE, DISCUSSION, LESSON, SUMMARY, URL, UNIT, FakeMCP, FakeStudio, analysis_plan,
 )
 
 
 class Response:
-    def __init__(self, value, status=200):
+    def __init__(self, value, status=200, text=None):
         self.value = value
         self.status_code = status
-        self.text = ""
+        self.text = value if text is None and isinstance(value, str) else text or ""
 
     def json(self):
         return copy.deepcopy(self.value)
@@ -36,13 +36,33 @@ class StudioTransport:
         self.studio = studio
         self.headers = {}
         self.cookies = Cookies()
+        self.learner_requests = []
+        self.learner_orders = []
+        self.publish_requests = []
 
     def request(self, method, url, **kwargs):
-        path = unquote(urlsplit(url).path)
+        parsed = urlsplit(url)
+        path = unquote(parsed.path)
+        if parsed.netloc.startswith("courses.") and path.startswith("/xblock/") and method == "GET":
+            locator = path.removeprefix("/xblock/")
+            self.learner_requests.append((parsed.netloc, locator))
+            self.learner_orders.append((locator, list(self.studio.rendered_children.get(locator, []))))
+            return Response("", text=self.studio.get_learner_block(locator))
         if path == f"/course/{COURSE}":
             if kwargs.get("params") == {"format": "concise"}:
                 return Response(self.studio.get_course_structure(COURSE))
-            return Response(self.studio.get_course_publication_structure(COURSE))
+            tree = self.studio.get_course_publication_structure(COURSE)
+
+            def omit_vertical_children(item):
+                if item["category"] == "vertical":
+                    item.pop("child_info", None)
+                    item["has_children"] = True
+                    return
+                for child in item.get("child_info", {}).get("children", []):
+                    omit_vertical_children(child)
+
+            omit_vertical_children(tree)
+            return Response(tree)
         if path == "/xblock/" and method == "POST":
             body = kwargs["json"]
             return Response({"locator": self.studio.create_block(body["parent_locator"], body["category"])})
@@ -64,6 +84,7 @@ class StudioTransport:
             self.studio.reorder_children(rest, kwargs["json"]["children"])
             return Response({"id": rest})
         if method == "POST" and kwargs.get("headers", {}).get("X-HTTP-Method-Override") == "PATCH":
+            self.publish_requests.append(rest)
             self.studio.publish_vertical(rest)
             return Response({"id": rest})
         if method == "GET":
@@ -90,6 +111,41 @@ def test_course_entry_verifies_actual_studio_poll_read_shape(tmp_path):
     assert len(course.created) == 1
     assert course.blocks[course.created[0]]["metadata"]["max_selections"] == 2
     assert course.published[UNIT]["published"] is True
+
+
+def test_studio_client_reads_rendered_vertical_through_lms_session():
+    course = FakeStudio()
+    transport = StudioTransport(course)
+    studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
+                          session_factory=lambda: transport)
+
+    learner_html = studio.get_learner_block(UNIT)
+
+    assert f'data-usage-id="{UNIT}"' in learner_html
+    assert transport.learner_requests == [("courses.uat.firacademy.com", UNIT)]
+    assert [learner_html.index(locator) for locator in (LESSON, SUMMARY, DISCUSSION)] == sorted(
+        learner_html.index(locator) for locator in (LESSON, SUMMARY, DISCUSSION)
+    )
+
+
+def test_run_course_uses_rendered_order_when_published_outline_omits_vertical_children(tmp_path):
+    course = FakeStudio()
+    transport = StudioTransport(course)
+    studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
+                          session_factory=lambda: transport)
+
+    first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    first_publish_requests = list(transport.publish_requests)
+    second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    first_unit = next(item for item in first["publications"] if item.get("vertical") == UNIT)
+    second_unit = next(item for item in second["publications"] if item.get("vertical") == UNIT)
+    assert first_unit["status"] == second_unit["status"] == "complete"
+    assert second_unit["attempts"] == 0
+    assert first_publish_requests == [UNIT]
+    assert transport.publish_requests == first_publish_requests
+    assert any(locator == UNIT for _host, locator in transport.learner_requests)
+    assert transport.learner_orders[-1] == (UNIT, [LESSON, DISCUSSION, course.created[0], SUMMARY])
 
 
 def test_course_entry_reports_permission_failure_without_exposing_credentials(tmp_path):

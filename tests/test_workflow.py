@@ -47,7 +47,17 @@ class FakeStudio:
             DISCUSSION: {"id": DISCUSSION, "metadata": {"display_name": "已有讨论"}},
         }
         self.published = {}
+        self.rendered_children = {}
         self.created = []
+
+        def snapshot_units(item):
+            if item["category"] == "vertical":
+                self.rendered_children[item["id"]] = [child["id"] for child in item.get("child_info", {}).get("children", [])]
+                return
+            for child in item.get("child_info", {}).get("children", []):
+                snapshot_units(child)
+
+        snapshot_units(self.tree)
 
     def get_course_structure(self, course_id):
         assert course_id == COURSE
@@ -59,6 +69,9 @@ class FakeStudio:
         def add_state(n):
             if n["category"] == "vertical":
                 n.update(self.published.get(n["id"], {"published": False, "has_changes": True}))
+                n.pop("child_info", None)
+                n["has_children"] = True
+                return
             for child in n.get("child_info", {}).get("children", []):
                 add_state(child)
 
@@ -80,6 +93,15 @@ class FakeStudio:
     def get_block(self, locator):
         return copy.deepcopy(self.blocks.get(locator, {"id": locator, "metadata": {}}))
 
+    def get_learner_block(self, locator):
+        children = self.rendered_children.get(locator, [])
+        html = [f'<div class="xblock xblock-student_view-vertical" data-usage-id="{locator}" data-block-type="vertical">',
+                '<div class="vert-mod">']
+        html.extend(f'<div class="vert vert-{index}" data-id="{child}"></div>'
+                    for index, child in enumerate(children))
+        html.extend(["</div>", "</div>"])
+        return "\n".join(html)
+
     def create_block(self, parent, category):
         locator = loc(category, f"new{len(self.created) + 1}")
         self.find(parent)["child_info"]["children"].append(node(locator, "New"))
@@ -99,6 +121,8 @@ class FakeStudio:
 
     def publish_vertical(self, locator):
         self.published[locator] = {"published": True, "has_changes": False}
+        unit = self.find(locator)
+        self.rendered_children[locator] = [child["id"] for child in unit.get("child_info", {}).get("children", [])]
 
 
 class FakeMCP:

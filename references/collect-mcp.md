@@ -4,6 +4,8 @@
 
 MCP 返回的地址必须是服务实际返回值，不是请求参数的回显。运行脚本会核对实时来源环境、course key、章/节/单元定位及 Studio 当前父级；随后从 Studio 当前大纲和 XBlock API 读取题目、答案、解析和互动配置。不要使用叶子标题或顺序推断组件身份。
 
+发布校验不调用非实时结构 MCP：Studio 发布树提供 `published` / `has_changes` 状态；垂直单元的学员端 HTML 从 LMS `GET /xblock/<vertical>` 读取，并按直属 `.vert-N[data-id]` 顺序与 Studio 当前保存态对账。只有明确未发布状态或完整 HTML 明确缺项/顺序不同时重试一次；认证失败、网络错误、超时、空响应或结构不完整本身不会触发重试，但若 Studio 仍明确报告 `published=false` 或 `has_changes=true`，该独立失败信号仍允许唯一一次重试。
+
 在 Codex 中可通过 `functions.exec` 调用两个 MCP 工具，并用 Node REPL 写文件。长结果分块保存，检查每次调用是否失败；不要把课程数据或凭据打印到输出。以下代码中的 `dir`、`tenant`、`courseId` 取自 `locate` 结果，路径作为 JavaScript 字符串传递，不拼接 shell 命令：
 
 ```javascript

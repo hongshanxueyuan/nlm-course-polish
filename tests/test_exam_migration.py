@@ -90,7 +90,7 @@ def test_course_migrates_original_question_with_one_point_and_preserves_grading(
     assert list(tmp_path.rglob('source-questions.json'))
 
 
-def test_publication_without_child_details_is_unconfirmed(tmp_path):
+def test_publication_without_vertical_child_details_uses_learner_render(tmp_path):
     class PublicationOutlineStudio(ExamStudio):
         def get_course_publication_structure(self, course_id):
             tree = super().get_course_publication_structure(course_id)
@@ -104,8 +104,8 @@ def test_publication_without_child_details_is_unconfirmed(tmp_path):
             return tree
     studio = PublicationOutlineStudio()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result['status'] == 'partial'
-    assert all(item['status'] == 'unconfirmed' for item in result['publications'])
+    assert result['status'] == 'complete'
+    assert all(item['status'] == 'complete' for item in result['publications'])
 
 
 def test_completed_exam_and_interaction_resume_without_duplicates(tmp_path):
@@ -156,6 +156,42 @@ def test_exam_publication_retries_only_confirmed_failed_section(tmp_path):
     exam_publication = next(item for item in result['publications'] if item.get('kind') == 'exam')
     assert exam_publication['status'] == 'complete'
     assert exam_publication['attempts'][exam_publication['vertical']] == 1
+    assert exam_publication['attempts'][exam_publication['section']] == 2
+    assert studio.exam_section_calls == 2
+
+
+def test_exam_section_retries_when_published_child_list_omits_exam_unit(tmp_path):
+    class SectionChildrenOmittedOnce(ExamStudio):
+        def __init__(self):
+            super().__init__()
+            self.exam_section_calls = 0
+            self.omit_exam_unit = False
+
+        def publish_sequential(self, locator):
+            if locator in self.exam_created and '+type@sequential+' in locator:
+                self.exam_section_calls += 1
+            super().publish_sequential(locator)
+            if locator in self.exam_created and '+type@sequential+' in locator:
+                self.omit_exam_unit = self.exam_section_calls == 1
+
+        def get_course_publication_structure(self, course_id):
+            tree = super().get_course_publication_structure(course_id)
+            if self.omit_exam_unit:
+                def omit_unit(item):
+                    if item['id'] in self.exam_created and '+type@sequential+' in item['id']:
+                        item['child_info']['children'] = []
+                        return
+                    for child in item.get('child_info', {}).get('children', []):
+                        omit_unit(child)
+                omit_unit(tree)
+            return tree
+
+    studio = SectionChildrenOmittedOnce()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    exam_publication = next(item for item in result['publications'] if item.get('kind') == 'exam')
+    assert exam_publication['status'] == 'complete'
+    assert exam_publication['attempts'][exam_publication['vertical']] == 2
     assert exam_publication['attempts'][exam_publication['section']] == 2
     assert studio.exam_section_calls == 2
 
