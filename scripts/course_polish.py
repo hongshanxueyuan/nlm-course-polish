@@ -174,6 +174,15 @@ def _children(node: dict[str, Any], *, publication: bool = False) -> list[dict[s
     return children
 
 
+def _has_unknown_container_children(node: dict[str, Any]) -> bool:
+    if node.get("category") not in {"chapter", "sequential", "vertical"}:
+        return False
+    if "children_known" in node:
+        return node["children_known"] is not True
+    # Legacy migration snapshots did not record whether an empty container's child list was known.
+    return not bool(node.get("children"))
+
+
 def _index_tree(tree: Any, course_id: str, *, publication: bool = False) -> dict[str, dict[str, Any]]:
     if not isinstance(tree, dict):
         raise WorkflowError("structure_incomplete", "Studio 课程结构不可读取。")
@@ -392,17 +401,27 @@ def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str,
     for unit in training:
         if unit["id"] in deleted | unconfirmed:
             pending = list(unit["children"])
+            unit_descendants = set()
             while pending:
                 child = pending.pop(0)
+                unit_descendants.add(child)
                 training_descendants.add(child)
                 pending.extend(index[child]["children"])
             if unit["id"] in deleted:
-                questions.extend(copy.deepcopy([q for q in snapshot["questions"] if q["source_vertical"] == unit["id"]]))
+                restored_tree = {unit["id"], *unit_descendants}
+                if any(_has_unknown_container_children(index[locator]) for locator in restored_tree):
+                    incomplete.append(unit["id"])
+                    incomplete_reasons[unit["id"]] = {
+                        "error": "original_unit_structure_incomplete",
+                        "reason": "原题快照未能确认原单元的子组件列表完整性，无法确认题库是否完整。",
+                    }
+                else:
+                    questions.extend(copy.deepcopy([q for q in snapshot["questions"] if q["source_vertical"] == unit["id"]]))
             else:
                 incomplete.append(unit["id"])
                 incomplete_reasons[unit["id"]] = {"error": "original_unit_unconfirmed", "reason": "原单元缺失或状态变化，无法确认原题完整性。"}
             continue
-        if not unit["children_known"]:
+        if _has_unknown_container_children(unit):
             incomplete.append(unit["id"])
             incomplete_reasons[unit["id"]] = {
                 "error": "original_unit_structure_incomplete",
@@ -415,7 +434,7 @@ def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str,
             child = pending.pop(0)
             entry = index[child]
             training_descendants.add(child)
-            if entry["category"] in {"chapter", "sequential", "vertical"} and not entry["children_known"]:
+            if _has_unknown_container_children(entry):
                 incomplete.append(child)
                 incomplete_reasons[child] = {
                     "error": "original_unit_structure_incomplete",

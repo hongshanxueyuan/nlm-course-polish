@@ -8,7 +8,14 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .course_polish import WorkflowError, _atomic_json, _index_tree, _load_json, _question_records
+from .course_polish import (
+    WorkflowError,
+    _atomic_json,
+    _has_unknown_container_children,
+    _index_tree,
+    _load_json,
+    _question_records,
+)
 
 if TYPE_CHECKING:
     from .course_polish import CourseIdentity
@@ -279,7 +286,7 @@ def _unit_matches_snapshot(studio: Any, current: dict[str, dict[str, Any]], snap
         prior, actual = original.get(locator), current.get(locator)
         if not prior or not actual or any(prior.get(k) != actual.get(k) for k in ("id", "parent", "category", "name", "children")):
             return False
-        if actual["category"] in {"chapter", "sequential", "vertical"} and not actual["children_known"]:
+        if _has_unknown_container_children(actual):
             return False
         pending.extend(prior["children"])
         if prior["category"] == "problem":
@@ -316,7 +323,7 @@ def _delete_units(identity: CourseIdentity, studio: Any, directory: Path, action
                 results.append({'vertical': locator, 'status': 'unconfirmed', 'reason': '原单元缺失且没有可信删除记录'})
             continue
         item = current[locator]
-        if item["category"] == "vertical" and not item["children_known"]:
+        if _has_unknown_container_children(item):
             results.append({'vertical': locator, 'status': 'unconfirmed', 'reason': '原单元的子组件列表未返回'})
             continue
         if (item['category'] != 'vertical' or item['name'].strip() != '在线训战'

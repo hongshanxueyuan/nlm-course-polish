@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from scripts import nlm_course_polish
-from scripts.course_polish import WorkflowError, course_identity, run_course
+from scripts.course_polish import WorkflowError, _course_dir, _index_tree, course_identity, run_course
+from scripts.exam import _digest
 from tests.test_workflow import COURSE, SECTION, TRAINING, FakeMCP, FakeStudio, PROBLEM, UNIT, URL, analysis_plan
 
 
@@ -214,3 +215,47 @@ def test_delete_refuses_unknown_live_training_children_even_when_snapshot_is_emp
     assert deleted == [{'vertical': TRAINING, 'status': 'unconfirmed', 'reason': '原单元的子组件列表未返回'}]
     assert not studio.delete_calls
     assert studio.find(TRAINING) is not None
+
+
+def test_deleted_legacy_snapshot_with_unknown_children_requires_question_decision(tmp_path):
+    identity = course_identity(URL)
+    studio = UnknownTrainingChildrenStudio()
+    original_index = _index_tree(studio.get_course_structure(COURSE), COURSE)
+    for node in original_index.values():
+        node.pop('children_known', None)
+    original_training = original_index[TRAINING]
+    snapshot = {
+        'version': 1,
+        'identity': identity,
+        'studio': original_index,
+        'runtime': FakeMCP().get_runtime_course_content('uat', COURSE),
+        'questions': [],
+        'training': [{'id': TRAINING, 'parent': original_training['parent'],
+                      'children': original_training['children']}],
+        'incomplete': [],
+        'source_fingerprint': 'legacy-empty-question-snapshot',
+        'grading': None,
+        'selected': [],
+        'excluded': [],
+    }
+    actions = {
+        'snapshot_digest': _digest(snapshot),
+        'nodes': {},
+        'deletions': {TRAINING: {'status': 'deleted', 'parent': original_training['parent'],
+                                 'children': original_training['children']}},
+    }
+    section = studio.find(SECTION)
+    section['child_info']['children'] = [child for child in section['child_info']['children']
+                                        if child['id'] != TRAINING]
+    work_dir = _course_dir(tmp_path, identity)
+    work_dir.mkdir(parents=True)
+    (work_dir / 'migration-snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    (work_dir / 'exam-actions.json').write_text(json.dumps(actions), encoding='utf-8')
+
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert result['status'] == 'needs_question_decision'
+    assert result['no_questions'] is False
+    assert result['incomplete'] == [TRAINING]
+    assert result['incomplete_reasons'][TRAINING]['error'] == 'original_unit_structure_incomplete'
+    assert not studio.created and not studio.published and not studio.delete_calls
