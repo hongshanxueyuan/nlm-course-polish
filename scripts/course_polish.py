@@ -129,7 +129,7 @@ def _load_json(path: Path, default: Any) -> Any:
         raise WorkflowError("invalid_checkpoint", "本地运行记录无法读取，不能安全续跑。") from exc
 
 
-def _course_dir(root: Path, identity: dict[str, str]) -> Path:
+def _course_dir(root: Path, identity: CourseIdentity) -> Path:
     base = root / "course-polish" / identity["tenant"]
     old_name = identity["course_id"].replace(":", "_").replace("+", "_")
     legacy = base / old_name
@@ -203,7 +203,7 @@ def _index_tree(tree: Any, course_id: str, *, publication: bool = False) -> dict
     return index
 
 
-def _verify_mcp(identity: dict[str, str], base: Any, runtime: Any,
+def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
                 studio_index: dict[str, dict[str, Any]]) -> None:
     base = _json_value(base)
     if isinstance(base, dict):
@@ -341,7 +341,7 @@ def _fingerprint(stable: dict[str, Any], records: dict[str, Any], uncertain: set
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _collect(identity: dict[str, str], mcp: Any, studio: Any, records: dict[str, Any],
+def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str, Any],
              previous_plan: Any, records_path: Path) -> dict[str, Any]:
     from .exam import load_migration, reconcile_snapshot
 
@@ -691,7 +691,7 @@ class _RenderedVertical(HTMLParser):
                 return
 
 
-def _rendered_children(studio: Any, identity: dict[str, str], locator: str) -> tuple[list[str] | None, dict[str, str] | None]:
+def _rendered_children(studio: Any, identity: CourseIdentity, locator: str) -> tuple[list[str] | None, dict[str, str] | None]:
     try:
         markup = studio.get_learner_block(locator)
     except WorkflowError as exc:
@@ -876,7 +876,7 @@ def _analysis_input(analysis: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _move_unique_summary_to_end(identity: dict[str, str], studio: Any, locator: str,
+def _move_unique_summary_to_end(identity: CourseIdentity, studio: Any, locator: str,
                                 index: dict[str, dict[str, Any]]) -> dict[str, Any]:
     children = index[locator]["children"]
     summaries = [child for child in children if index[child]["name"].strip() == "本节要点"]
@@ -905,7 +905,7 @@ def _move_unique_summary_to_end(identity: dict[str, str], studio: Any, locator: 
             "reason": "" if confirmed else "本节要点顺序未确认", "changed": True}
 
 
-def _order_summaries(identity: dict[str, str], studio: Any) -> tuple[list[dict[str, Any]], list[str]]:
+def _order_summaries(identity: CourseIdentity, studio: Any) -> tuple[list[dict[str, Any]], list[str]]:
     course_id = identity["course_id"]
     current = _index_tree(studio.get_course_structure(course_id), course_id)
     units = [node for node in current.values() if node["category"] == "vertical" and node["name"].strip() == "赋能内容"]
@@ -936,7 +936,7 @@ def _order_summaries(identity: dict[str, str], studio: Any) -> tuple[list[dict[s
     return results, publish
 
 
-def _apply_interaction(identity: dict[str, str], studio: Any, item: dict[str, Any],
+def _apply_interaction(identity: CourseIdentity, studio: Any, item: dict[str, Any],
                        path: Path, records: dict[str, Any]) -> dict[str, Any]:
     course_id = identity["course_id"]
     index = _index_tree(studio.get_course_structure(course_id), course_id)
@@ -1011,7 +1011,7 @@ def _apply_interaction(identity: dict[str, str], studio: Any, item: dict[str, An
             "summary": summary_result["status"], "summary_reason": summary_result["reason"]}
 
 
-def _training_unit_report(identity: dict[str, str], studio: Any, units: list[dict[str, Any]],
+def _training_unit_report(identity: CourseIdentity, studio: Any, units: list[dict[str, Any]],
                           deletions: list[dict[str, Any]], known_deleted: set[str]) -> tuple[list[str], list[str], dict[str, str] | None]:
     """Report retained and uncertain original units from the final Studio structure."""
     try:
@@ -1081,7 +1081,7 @@ def _published_target_status(live: dict[str, dict[str, Any]], published: dict[st
     return "complete"
 
 
-def _publish_and_verify(identity: dict[str, str], studio: Any, live: dict[str, dict[str, Any]],
+def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, dict[str, Any]],
                         publishers: dict[str, Any]) -> dict[str, Any]:
     attempts = {locator: 0 for locator in publishers}
     errors: dict[str, Any] = {}

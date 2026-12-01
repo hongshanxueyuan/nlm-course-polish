@@ -6,9 +6,12 @@ import json
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .course_polish import WorkflowError, _atomic_json, _index_tree, _load_json, _question_records
+
+if TYPE_CHECKING:
+    from .course_polish import CourseIdentity
 
 
 def _digest(value: Any) -> str:
@@ -23,7 +26,7 @@ def _action_path(directory: Path) -> Path:
     return directory / 'exam-actions.json'
 
 
-def load_migration(directory: Path, identity: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+def load_migration(directory: Path, identity: CourseIdentity) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     snapshot = _load_json(_snapshot_path(directory), None)
     actions = _load_json(_action_path(directory), {})
     if snapshot is None:
@@ -221,7 +224,7 @@ def _matches_problem(block: Any, source_xml: str, expected: list[dict[str, Any]]
         return False
 
 
-def _ensure_exam_node(identity: dict[str, str], studio: Any, directory: Path, actions: dict[str, Any],
+def _ensure_exam_node(identity: CourseIdentity, studio: Any, directory: Path, actions: dict[str, Any],
                       key: str, parent: str, category: str, display_name: str) -> tuple[str | None, str]:
     course = identity['course_id']
     record = actions.setdefault('nodes', {}).get(key)
@@ -293,7 +296,7 @@ def _unit_matches_snapshot(studio: Any, current: dict[str, dict[str, Any]], snap
     return True
 
 
-def _delete_units(identity: dict[str, str], studio: Any, directory: Path, actions: dict[str, Any],
+def _delete_units(identity: CourseIdentity, studio: Any, directory: Path, actions: dict[str, Any],
                   snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     results = []
     course = identity['course_id']
@@ -344,7 +347,7 @@ def _delete_units(identity: dict[str, str], studio: Any, directory: Path, action
     return results
 
 
-def apply_exam(identity: dict[str, str], studio: Any, directory: Path, analysis: dict[str, Any],
+def apply_exam(identity: CourseIdentity, studio: Any, directory: Path, analysis: dict[str, Any],
                exam: dict[str, Any], *, no_questions: bool = False) -> dict[str, Any]:
     result = {**exam, 'status': 'skipped', 'question_count': len(exam.get('selected', [])), 'saved_question_count': 0, 'score': 0,
               'grader_type': '通关考试', 'deletions': [], 'problems': []}
