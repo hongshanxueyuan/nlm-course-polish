@@ -530,6 +530,99 @@ def test_confirmed_publish_failure_is_retried_once_and_reconciled(tmp_path):
     assert studio.publish_calls == 2
 
 
+def test_pre_publish_outline_can_be_incomplete_and_confirm_complete_after_publish(tmp_path):
+    class TruncatedUntilSequentialPublish(TwoUnitsStudio):
+        def __init__(self):
+            super().__init__()
+            self.sequential_is_published = False
+            self.publish_calls = []
+
+        def get_course_publication_structure(self, course_id):
+            tree = super().get_course_publication_structure(course_id)
+            if not self.sequential_is_published:
+                def truncate_section(item):
+                    if item["id"] == SECTION:
+                        item.pop("child_info", None)
+                        item["has_children"] = True
+                        return
+                    for child in item.get("child_info", {}).get("children", []):
+                        truncate_section(child)
+
+                truncate_section(tree)
+            return tree
+
+        def publish_sequential(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_sequential(locator)
+            if locator == SECTION:
+                self.sequential_is_published = True
+
+        def publish_vertical(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_vertical(locator)
+
+        def get_learner_block(self, locator):
+            children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
+            return learner_vertical_html(locator, children)
+
+    studio = TruncatedUntilSequentialPublish()
+    first = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    assert first["status"] == "complete"
+    publication = next(item for item in first["publications"] if item["section"] == SECTION)
+    assert publication["status"] == "complete"
+    assert publication["publish_attempts"] == {SECTION: 1, TRAINING: 1}
+    assert studio.publish_calls == [SECTION, TRAINING, SECTION_2, TRAINING_2]
+
+    second = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    assert second["status"] == "complete"
+    recovered = next(item for item in second["publications"] if item["section"] == SECTION)
+    assert recovered["attempts"] == 0
+    assert studio.publish_calls == [SECTION, TRAINING, SECTION_2, TRAINING_2]
+
+
+def test_pre_publish_outline_read_failure_still_publishes_verified_sequential_targets(tmp_path):
+    class PrePublishReadFailsOnce(TwoUnitsStudio):
+        def __init__(self):
+            super().__init__()
+            self.publication_reads = 0
+            self.publish_calls = []
+
+        def get_course_publication_structure(self, course_id):
+            self.publication_reads += 1
+            if self.publication_reads == 1:
+                raise WorkflowError("network", "发布前大纲回读失败")
+            return super().get_course_publication_structure(course_id)
+
+        def publish_sequential(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_sequential(locator)
+
+        def publish_vertical(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_vertical(locator)
+
+        def get_learner_block(self, locator):
+            children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
+            return learner_vertical_html(locator, children)
+
+    studio = PrePublishReadFailsOnce()
+    first = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    assert first["status"] == "complete"
+    publication = next(item for item in first["publications"] if item["section"] == SECTION)
+    assert publication["publish_attempts"] == {SECTION: 1, TRAINING: 1}
+    assert studio.publish_calls == [SECTION, TRAINING, SECTION_2, TRAINING_2]
+
+    second = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
+
+    assert second["status"] == "complete"
+    recovered = next(item for item in second["publications"] if item["section"] == SECTION)
+    assert recovered["attempts"] == 0
+    assert studio.publish_calls == [SECTION, TRAINING, SECTION_2, TRAINING_2]
+
+
 def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
     class CountPublications(TwoUnitsStudio):
         def __init__(self):
@@ -700,7 +793,7 @@ def test_empty_or_duplicate_learner_response_is_unconfirmed_without_retry(tmp_pa
     assert studio.publish_calls == 1
 
 
-def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without_publish(tmp_path):
+def test_changed_section_is_published_but_unconfirmed_if_outline_stays_incomplete(tmp_path):
     class TruncatedPublicationTree(FakeStudio):
         def __init__(self):
             super().__init__()
@@ -724,6 +817,10 @@ def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without
             self.publish_calls.append(locator)
             super().publish_vertical(locator)
 
+        def publish_sequential(self, locator):
+            self.publish_calls.append(locator)
+            super().publish_sequential(locator)
+
         def get_learner_block(self, locator):
             children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
             return learner_vertical_html(locator, children)
@@ -732,8 +829,10 @@ def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
     assert result["publications"][0]["status"] == "unconfirmed"
-    assert result["publications"][0]["attempts"] == 0
-    assert studio.publish_calls == []
+    assert result["publications"][0]["attempts"] == 1
+    assert result["publications"][0]["publish_attempts"] == {SECTION: 1, TRAINING: 1}
+    assert studio.publish_calls == [SECTION, TRAINING]
+    assert studio.published[SECTION]["published"] and studio.published[TRAINING]["published"]
 
 
 def test_still_failing_component_is_reported_and_its_unit_is_published(tmp_path):
@@ -762,7 +861,7 @@ def test_unconfirmed_publication_does_not_block_other_units(tmp_path):
 
         def get_course_publication_structure(self, course_id):
             self.reads += 1
-            if self.reads == 1:
+            if self.reads == 2:
                 raise WorkflowError("network", "发布状态回读失败")
             return super().get_course_publication_structure(course_id)
 
@@ -775,8 +874,9 @@ def test_unconfirmed_publication_does_not_block_other_units(tmp_path):
 
     assert result["status"] == "partial"
     assert [entry["status"] for entry in result["publications"]] == ["unconfirmed", "complete"]
-    assert TRAINING not in studio.published and studio.published[TRAINING_2]["published"]
-    assert studio.publish_calls == [TRAINING_2]
+    assert studio.published[SECTION]["published"] and studio.published[TRAINING]["published"]
+    assert studio.published[SECTION_2]["published"] and studio.published[TRAINING_2]["published"]
+    assert studio.publish_calls == [TRAINING, TRAINING_2]
 
 
 def test_publish_readback_failure_is_unconfirmed_without_retry(tmp_path):

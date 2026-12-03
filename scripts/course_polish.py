@@ -1015,6 +1015,12 @@ def _post_quiz_placeholders(section: str, vertical: str | None, items: list[dict
     return [result]
 
 
+def _post_quiz_failure_status(exc: Exception) -> str:
+    return ("failed" if isinstance(exc, WorkflowError)
+            and exc.code in {"authentication", "permission", "invalid_plan"}
+            else "unconfirmed")
+
+
 def _process_post_quiz_unit(identity: CourseIdentity, studio: Any, analysis: dict[str, Any],
                             section: str, vertical: str, items: list[dict[str, Any]],
                             path: Path, records: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
@@ -1154,9 +1160,7 @@ def _process_post_quiz_sections(identity: CourseIdentity, studio: Any, analysis:
             results, modified = _process_post_quiz_unit(identity, studio, analysis, section, vertical,
                                                         items, path, records)
         except Exception as exc:
-            status = ("failed" if isinstance(exc, WorkflowError)
-                      and exc.code in {"authentication", "permission", "invalid_plan"}
-                      else "unconfirmed")
+            status = _post_quiz_failure_status(exc)
             reason = exc.message if isinstance(exc, WorkflowError) else "题后互动处理或回读失败"
             results = _post_quiz_placeholders(section, vertical, items, reason)
             results[0]["status"] = status
@@ -1188,9 +1192,7 @@ def _process_post_quiz_sections(identity: CourseIdentity, studio: Any, analysis:
                 section, vertical, items,
                 exc.message if isinstance(exc, WorkflowError) else "题后互动重试或回读失败",
             )
-            retry_results[0]["status"] = ("failed" if isinstance(exc, WorkflowError)
-                                           and exc.code in {"authentication", "permission", "invalid_plan"}
-                                           else "unconfirmed")
+            retry_results[0]["status"] = _post_quiz_failure_status(exc)
             modified = bool(_created_interaction_locators(items, records))
         for result in retry_results:
             result["attempts"] = 2
@@ -1306,6 +1308,23 @@ def _published_target_status(live: dict[str, dict[str, Any]], published: dict[st
     return "complete"
 
 
+def _has_verified_sequential_publisher(live: dict[str, dict[str, Any]],
+                                       publishers: dict[str, Any]) -> bool:
+    for locator in publishers:
+        section = live.get(locator)
+        if (not section or section["category"] != "sequential"
+                or not section["children_known"]):
+            continue
+        verticals = [live.get(target) for target in publishers
+                     if live.get(target, {}).get("category") == "vertical"
+                     and live[target]["parent"] == locator]
+        if (verticals and all(vertical and vertical["children_known"]
+                              and vertical["id"] in section["children"]
+                              for vertical in verticals)):
+            return True
+    return False
+
+
 def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, dict[str, Any]],
                         publishers: dict[str, Any]) -> dict[str, Any]:
     attempts = {locator: 0 for locator in publishers}
@@ -1338,25 +1357,46 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
             result["errors"] = {**(errors if isinstance(errors, dict) else {}), **read_errors}
         return result
 
+    initial_read_failed = False
     try:
         published = read_publication()
     except Exception as exc:
-        result = {"status": "unconfirmed", "attempts": attempts, "reason": "发布状态回读失败"}
-        if isinstance(exc, WorkflowError):
-            result.update({"error": exc.code, "reason": exc.message})
-        return result
+        if not _has_verified_sequential_publisher(live, publishers):
+            result = {"status": "unconfirmed", "attempts": attempts, "reason": "发布状态回读失败"}
+            if isinstance(exc, WorkflowError):
+                result.update({"error": exc.code, "reason": exc.message})
+            return result
+        initial_read_failed = True
+        published = {}
 
-    incomplete_sections = [locator for locator in publishers
-                           if live.get(locator, {}).get("category") == "sequential"
-                           and (not published.get(locator) or not published[locator]["children_known"])]
-    if incomplete_sections:
-        return {"status": "unconfirmed", "attempts": attempts,
-                "reason": "发布大纲未返回完整的小节组件列表"}
-
-    states, read_errors = read_states(published)
+    if initial_read_failed:
+        states = {locator: "unconfirmed" for locator in publishers}
+        read_errors: dict[str, dict[str, str]] = {}
+    else:
+        states, read_errors = read_states(published)
     if all(state == "complete" for state in states.values()):
         return {"status": "complete", "attempts": attempts}
-    pending = [locator for locator, state in states.items() if state == "failed"]
+
+    incomplete_published_sections = {
+        locator for locator in publishers
+        if (live.get(locator, {}).get("category") == "sequential"
+            and live[locator]["children_known"]
+            and (not published.get(locator)
+                 or (published[locator]["category"] == "sequential"
+                     and published[locator]["parent"] == live[locator]["parent"]
+                     and not published[locator]["children_known"])))
+    }
+    if initial_read_failed:
+        pending = list(publishers)
+    else:
+        incomplete_published_targets = set(incomplete_published_sections)
+        incomplete_published_targets.update(
+            locator for locator in publishers
+            if (live.get(locator, {}).get("category") == "vertical"
+                and live[locator]["parent"] in incomplete_published_sections)
+        )
+        pending = [locator for locator, state in states.items()
+                   if state == "failed" or locator in incomplete_published_targets]
     if (not pending and any(not live.get(locator) or not live[locator]["children_known"]
                             for locator in publishers)):
         return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
