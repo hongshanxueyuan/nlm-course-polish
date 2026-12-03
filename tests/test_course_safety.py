@@ -76,18 +76,24 @@ def test_duplicate_runtime_text_cannot_stand_in_for_missing_lecture(tmp_path):
     assert not studio.published
 
 
-def test_existing_unit_is_sorted_and_published_without_new_interaction(tmp_path):
-    from tests.test_workflow import LESSON, SUMMARY, DISCUSSION
+def test_existing_component_order_is_preserved_when_no_interaction_is_planned(tmp_path):
     studio = FakeStudio()
+    original_teaching = [item['id'] for item in studio.find(UNIT)['child_info']['children']]
+    original_training = [item['id'] for item in studio.find(TRAINING)['child_info']['children']]
+
     def no_new_interaction(analysis):
         plan = analysis_plan(analysis)
         plan['interactions'] = []
         return plan
+
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=no_new_interaction, work_root=tmp_path)
-    assert [n['id'] for n in studio.find(UNIT)['child_info']['children']] == [LESSON, DISCUSSION, SUMMARY]
-    assert studio.published[UNIT]['published'] is True
+    assert result['status'] == 'partial'
+    assert result['components'][0]['status'] == 'skipped'
+    assert [item['id'] for item in studio.find(UNIT)['child_info']['children']] == original_teaching
+    assert [item['id'] for item in studio.find(TRAINING)['child_info']['children']] == original_training
     assert not studio.created
-    assert result['summaries'][0]['status'] == 'complete'
+    assert not studio.deleted
+    assert not studio.published
 
 
 def test_course_workspace_is_distinct_for_case_sensitive_course_keys(monkeypatch, capsys, tmp_path):
@@ -138,7 +144,12 @@ def test_unknown_training_children_do_not_block_analysis_or_remove_unit(tmp_path
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analyze, work_root=tmp_path)
 
-    assert result['status'] == 'complete'
+    assert result['status'] == 'partial'
     assert len(analyzed) == 1
-    assert result['training_units']['preserved'] == [TRAINING]
+    assert result['components'][0]['status'] == 'skipped'
+    assert result['training_units']['preserved'] == []
+    assert result['training_units']['unconfirmed'] == [TRAINING]
     assert studio.find(TRAINING) is not None
+    assert not studio.created
+    assert not studio.deleted
+    assert not studio.published

@@ -17,7 +17,11 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 COURSE_RE = re.compile(r"^course-v1:([A-Za-z0-9._-]+)\+([A-Za-z0-9._-]+)\+([A-Za-z0-9._-]+)$")
 BLOCK_RE = re.compile(r"^block-v1:([A-Za-z0-9._-]+)\+([A-Za-z0-9._-]+)\+([A-Za-z0-9._-]+)\+type@([A-Za-z0-9_-]+)\+block@([A-Za-z0-9._-]+)$")
 INTERACTIONS = {"poll", "survey", "discussion", "word_cloud", "debate"}
+# Course satisfaction is a learner input activity, though it is not an interaction
+# type the planner may create. A post-quiz survey already occupies that activity slot.
+POST_QUIZ_INTERACTIONS = INTERACTIONS | {"course_satisfaction"}
 INVENTORY_TYPES = INTERACTIONS | {"edx_sga", "course_satisfaction"}
+POST_QUIZ_OPERATION_PREFIX = "__post_quiz__:"
 
 
 class CourseIdentity(TypedDict):
@@ -262,18 +266,40 @@ def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
 
 
 def _fingerprint(stable: dict[str, Any], records: dict[str, Any], uncertain: set[str]) -> str:
-    index = stable["studio"]
+    index = copy.deepcopy(stable["studio"])
     owned = {record.get("locator") for record in records.values()
              if isinstance(record, dict) and record.get("status") in {"created", "configured"}
              and isinstance(record.get("locator"), str)} | uncertain
+
+    inventory = copy.deepcopy(stable["inventory"])
+    inventory_ids = {item["id"] for item in inventory}
+    for key, record in records.items():
+        if (not key.startswith(POST_QUIZ_OPERATION_PREFIX) or not isinstance(record, dict)
+                or record.get("status") not in {"deleting", "deleted", "complete"}):
+            continue
+        target = record.get("target")
+        target_node = record.get("target_node")
+        vertical = index.get(record.get("vertical"))
+        before = record.get("before_children")
+        if (not isinstance(target, str) or target in index or not isinstance(target_node, dict)
+                or not vertical or not isinstance(before, list) or target not in before):
+            continue
+        children = [child for child in vertical["children"] if child not in owned]
+        if target not in children:
+            position = before.index(target)
+            children.insert(min(position, len(children)), target)
+            vertical["children"] = children
+        index[target] = copy.deepcopy(target_node)
+        saved = record.get("target_inventory")
+        if isinstance(saved, dict) and target not in inventory_ids:
+            inventory.append(copy.deepcopy(saved))
+            inventory_ids.add(target)
+
     structure = {}
     for locator, node in index.items():
         if locator in owned:
             continue
         children = [child for child in node["children"] if child not in owned]
-        summaries = [child for child in children if index[child]["name"].strip() == "本节要点"]
-        if len(summaries) == 1:
-            children = [child for child in children if child != summaries[0]] + summaries
         structure[locator] = {key: node[key] for key in ("id", "parent", "category", "name")}
         structure[locator]["children"] = children
     runtime = copy.deepcopy(stable["runtime"])
@@ -281,13 +307,13 @@ def _fingerprint(stable: dict[str, Any], records: dict[str, Any], uncertain: set
         for section in chapter["sections"]:
             for vertical in section["verticals"]:
                 vertical["blocks"] = sorted(vertical["blocks"], key=lambda block: json.dumps(block, ensure_ascii=False, sort_keys=True))
-    inventory = []
-    for item in stable["inventory"]:
+    saved_inventory = []
+    for item in inventory:
         if item["id"] not in owned:
             saved = item["saved"]
-            inventory.append({"id": item["id"], "data": saved.get("data"), "metadata": saved.get("metadata")})
+            saved_inventory.append({"id": item["id"], "data": saved.get("data"), "metadata": saved.get("metadata")})
     data = {"identity": stable["identity"], "studio": structure, "runtime": runtime,
-            "inventory": inventory}
+            "inventory": sorted(saved_inventory, key=lambda item: item["id"])}
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -311,18 +337,15 @@ def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str,
                     vertical["blocks"] = []
 
     uncertain = _adopt_completed_creations(index, studio, records, previous_plan, records_path)
-    owned = {record.get("locator") for record in records.values()
-             if isinstance(record, dict) and isinstance(record.get("locator"), str)} | uncertain
     inventory = []
     for block in index.values():
         if block["category"] not in INVENTORY_TYPES:
             continue
         try:
             saved = studio.get_block(block["id"])
-        except WorkflowError as exc:
-            if block["id"] not in owned:
-                raise
-            saved = {"unconfirmed": True, "error": exc.code}
+        except Exception as exc:
+            saved = {"unconfirmed": True,
+                     "error": exc.code if isinstance(exc, WorkflowError) else "studio_error"}
         inventory.append({**block, "saved": saved})
 
     stable = {"identity": identity, "studio": index, "runtime": runtime,
@@ -348,19 +371,29 @@ def _plan(analysis: dict[str, Any], plan: Any) -> list[dict[str, Any]]:
     interactions = plan.get("interactions")
     if not isinstance(interactions, list):
         raise WorkflowError("invalid_plan", "教学方案缺少互动列表。")
+    training_by_id = {unit["id"]: unit for unit in analysis["training"]}
     ids = set()
+    grouped = {}
     for interaction in interactions:
         kind = interaction.get("type") if isinstance(interaction, dict) else None
         definition = INTERACTION_DEFINITIONS.get(kind) if isinstance(kind, str) else None
         if not isinstance(interaction, dict) or definition is None:
             raise WorkflowError("invalid_plan", "互动类型不受支持。")
         item_id = interaction.get("id")
-        if not isinstance(item_id, str) or not item_id or item_id in ids:
+        if (not isinstance(item_id, str) or not item_id or item_id in ids
+                or item_id.startswith(POST_QUIZ_OPERATION_PREFIX)):
             raise WorkflowError("invalid_plan", "互动标识缺失或重复。")
         ids.add(item_id)
         common = all(isinstance(interaction.get(k), str) and interaction[k].strip() for k in ("title", "section", "vertical", "basis"))
         if not common or not definition["validate"](interaction):
             raise WorkflowError("invalid_plan", "互动文案、题项、选项或范围不完整。")
+        unit = training_by_id.get(interaction["vertical"])
+        if (not unit or unit["parent"] != interaction["section"]
+                or unit["name"].strip() != "在线训战"):
+            raise WorkflowError("invalid_plan", "互动必须位于其所属小节的在线训战单元。")
+        grouped.setdefault(interaction["vertical"], []).append(interaction)
+    if any(len(items) > 2 for items in grouped.values()):
+        raise WorkflowError("invalid_plan", "每个在线训战单元最多安排两个题后互动。")
     return interactions
 
 
@@ -621,6 +654,17 @@ def _interaction_spec(item: dict[str, Any]) -> tuple[str, dict[str, Any], Any]:
     return definition["category"], definition["fields"](item), definition["matches"]
 
 
+def _post_quiz_signature(items: list[dict[str, Any]], target: str | None) -> str:
+    interactions = []
+    for item in items:
+        _category, fields, _matches = _interaction_spec(item)
+        interactions.append({"id": item["id"], "section": item["section"],
+                             "vertical": item["vertical"], "type": item["type"],
+                             "basis": item["basis"], "fields": fields})
+    payload = {"target": target, "interactions": interactions}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def _validate_resume(interactions: list[dict[str, Any]], previous_plan: Any, records: dict[str, Any]) -> None:
     old = previous_plan.get("analysis") if isinstance(previous_plan, dict) else None
     previous_items = old.get("interactions") if isinstance(old, dict) else None
@@ -640,6 +684,19 @@ def _validate_resume(interactions: list[dict[str, Any]], previous_plan: Any, rec
             raise WorkflowError("invalid_plan", "同一单元中的互动方案重复。")
         signatures.add(signature)
 
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in interactions:
+        grouped.setdefault(item["vertical"], []).append(item)
+    for key, record in records.items():
+        if (not key.startswith(POST_QUIZ_OPERATION_PREFIX) or not isinstance(record, dict)
+                or record.get("status") not in {"deleting", "deleted", "complete"}):
+            continue
+        vertical = key[len(POST_QUIZ_OPERATION_PREFIX):]
+        items = grouped.get(vertical, [])
+        if (record.get("item_ids") != [item["id"] for item in items]
+                or record.get("signature") != _post_quiz_signature(items, record.get("target"))):
+            raise WorkflowError("invalid_plan", "题后互动操作已开始，续跑方案不能更换该小节的互动或顺序。")
+
 
 def _new_children(index: dict[str, Any], unit: dict[str, Any], before: list[str],
                   records: dict[str, Any]) -> list[str] | None:
@@ -647,13 +704,7 @@ def _new_children(index: dict[str, Any], unit: dict[str, Any], before: list[str]
     old_now = [child for child in current if child in before]
     if len(before) != len(set(before)) or set(old_now) != set(before):
         return None
-    summaries = [child for child in before if child in index and index[child]["name"].strip() == "本节要点"]
-    if len(summaries) == 1:
-        old_now = [child for child in old_now if child != summaries[0]]
-        original = [child for child in before if child != summaries[0]]
-    else:
-        original = before
-    if old_now != original:
+    if old_now != before:
         return None
     owned = {record.get("locator") for record in records.values()
              if isinstance(record, dict) and record.get("vertical") == unit["id"]
@@ -693,69 +744,175 @@ def _adopt_completed_creations(index: dict[str, Any], studio: Any, records: dict
     return uncertain
 
 
-def _analysis_input(analysis: dict[str, Any]) -> dict[str, Any]:
-    """Provide teaching content and course structure without quiz content."""
-    return {key: analysis[key] for key in ("identity", "studio", "runtime", "training", "inventory", "source_fingerprint")}
+def _contains_problem(index: dict[str, Any], locator: str) -> tuple[bool, bool]:
+    found = False
+    complete = True
+    pending = [locator]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        node = index.get(current)
+        if not node:
+            complete = False
+            continue
+        if node["category"] == "problem":
+            found = True
+            continue
+        if node["category"] == "library_content" and not node["children_known"]:
+            complete = False
+        pending.extend(node["children"])
+    return found, complete
 
 
-def _move_unique_summary_to_end(identity: CourseIdentity, studio: Any, locator: str,
-                                index: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    children = index[locator]["children"]
-    summaries = [child for child in children if index[child]["name"].strip() == "本节要点"]
-    if len(summaries) != 1:
-        reason = "未找到本节要点" if not summaries else "本节要点不唯一"
-        return {"status": "skipped", "reason": reason, "changed": False}
+def _post_quiz_target(index: dict[str, Any], section_id: str) -> dict[str, Any]:
+    section = index.get(section_id)
+    if not section or section["category"] != "sequential":
+        return {"status": "ambiguous", "reason": "目标小节无法定位"}
+    units = [node for node in index.values() if node["category"] == "vertical"
+             and node["parent"] == section_id and node["name"].strip() == "在线训战"]
+    if len(units) != 1:
+        return {"status": "ambiguous", "reason": "在线训战单元无法唯一定位"}
+    unit = units[0]
+    if not unit["children_known"]:
+        return {"status": "ambiguous", "vertical": unit["id"], "reason": "在线训战单元的组件列表无法确认"}
 
-    summary = summaries[0]
-    desired = [child for child in children if child != summary] + [summary]
-    if desired == children:
-        return {"status": "complete", "reason": "", "changed": False}
+    quiz_positions = []
+    for position, child in enumerate(unit["children"]):
+        contains, complete = _contains_problem(index, child)
+        if not complete:
+            return {"status": "ambiguous", "vertical": unit["id"], "reason": "题库组件无法确认，不能安全定位题后区域"}
+        if contains:
+            quiz_positions.append(position)
+    if not quiz_positions:
+        return {"status": "ambiguous", "vertical": unit["id"], "reason": "在线训战中没有可定位的小测验"}
 
+    post_quiz = unit["children"][max(quiz_positions) + 1:]
+    interactions = [locator for locator in post_quiz if index[locator]["category"] in POST_QUIZ_INTERACTIONS]
+    discussions = [locator for locator in interactions if index[locator]["category"] == "discussion"]
+    if discussions:
+        return {"status": "replace", "vertical": unit["id"], "target": discussions[-1],
+                "post_quiz": post_quiz}
+    if interactions:
+        return {"status": "already_has_interaction", "vertical": unit["id"],
+                "post_quiz": post_quiz}
+    return {"status": "empty", "vertical": unit["id"], "post_quiz": post_quiz}
+
+
+def _post_quiz_operation_key(vertical: str) -> str:
+    return POST_QUIZ_OPERATION_PREFIX + vertical
+
+
+def _created_interaction_locators(items: list[dict[str, Any]], records: dict[str, Any]) -> list[str]:
+    locators = []
+    for item in items:
+        record = records.get(item["id"])
+        locator = record.get("locator") if isinstance(record, dict) else None
+        if isinstance(locator, str) and record.get("status") in {"created", "configured"}:
+            locators.append(locator)
+    return locators
+
+
+def _verify_post_quiz_operation(index: dict[str, Any], operation: dict[str, Any],
+                                items: list[dict[str, Any]], records: dict[str, Any],
+                                path: Path, key: str) -> dict[str, Any]:
+    vertical = index.get(operation.get("vertical"))
+    before = operation.get("before_children")
+    target = operation.get("target")
+    if not vertical or vertical["category"] != "vertical" or not isinstance(before, list):
+        return {"status": "unconfirmed", "reason": "题后位置记录无法核对"}
+
+    created = _created_interaction_locators(items, records)
+    if target and target in index:
+        if (operation.get("status") == "deleting" and vertical["children"] == before
+                and index[target]["parent"] == vertical["id"]
+                and index[target]["category"] == "discussion"):
+            return {"status": "target_present"}
+        return {"status": "unconfirmed", "reason": "已删除的目标讨论重新出现或其他组件顺序发生变化"}
+
+    expected = [child for child in before if child != target] + created
+    if vertical["children"] != expected:
+        return {"status": "unconfirmed", "reason": "题后既有组件顺序或新增组件无法确认"}
+    if target and operation.get("status") == "deleting":
+        operation["status"] = "deleted"
+        _record(path, records, key, operation)
+    return {"status": "ready"}
+
+
+def _start_post_quiz_operation(index: dict[str, Any], analysis: dict[str, Any],
+                               items: list[dict[str, Any]], target: str | None,
+                               path: Path, records: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    vertical = items[0]["vertical"]
+    key = _post_quiz_operation_key(vertical)
+    signature = _post_quiz_signature(items, target)
+    operation = records.get(key)
+    if operation:
+        if (operation.get("signature") != signature or operation.get("target") != target
+                or operation.get("item_ids") != [item["id"] for item in items]):
+            raise WorkflowError("invalid_plan", "题后互动操作已开始，不能更换目标讨论或互动方案。")
+        return operation, key
+
+    unit = index[vertical]
+    target_inventory = next((item for item in analysis["inventory"] if item["id"] == target), None) if target else None
+    target_node = copy.deepcopy(index[target]) if target else None
+    if target and (target not in unit["children"] or not target_inventory):
+        raise WorkflowError("structure_incomplete", "目标讨论缺少可核对的课程快照。")
+    operation = {"status": "deleting" if target else "ready", "signature": signature,
+                 "section": items[0]["section"], "vertical": vertical, "target": target,
+                 "target_node": target_node, "target_inventory": copy.deepcopy(target_inventory),
+                 "before_children": list(unit["children"]),
+                 "item_ids": [item["id"] for item in items]}
+    _record(path, records, key, operation)
+    return operation, key
+
+
+def _delete_post_quiz_discussion(identity: CourseIdentity, studio: Any, operation: dict[str, Any],
+                                 items: list[dict[str, Any]], records: dict[str, Any],
+                                 path: Path, key: str) -> dict[str, Any]:
     try:
-        studio.reorder_children(locator, desired)
-    except Exception:
-        pass
-    try:
-        after = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
-        confirmed = after[locator]["children"] == desired
+        index = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
+        state = _verify_post_quiz_operation(index, operation, items, records, path, key)
     except Exception as exc:
-        result = {"status": "unconfirmed", "reason": "本节要点回读失败", "changed": True}
+        result = {"status": "unconfirmed", "reason": "目标讨论删除前的课程结构回读失败"}
         if isinstance(exc, WorkflowError):
             result.update({"error": exc.code, "reason": exc.message})
         return result
-    return {"status": "complete" if confirmed else "unconfirmed",
-            "reason": "" if confirmed else "本节要点顺序未确认", "changed": True}
+    if state["status"] == "ready":
+        return {"status": "complete"}
+    if state["status"] == "unconfirmed":
+        return state
+
+    target, vertical = operation["target"], operation["vertical"]
+    error = None
+    try:
+        studio.delete_discussion(vertical, target)
+    except Exception as exc:
+        error = exc
+    try:
+        index = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
+        state = _verify_post_quiz_operation(index, operation, items, records, path, key)
+    except Exception as exc:
+        result = {"status": "unconfirmed", "reason": "目标讨论删除后的课程结构回读失败"}
+        if isinstance(exc, WorkflowError):
+            result.update({"error": exc.code, "reason": exc.message})
+        return result
+    if state["status"] == "ready":
+        return {"status": "complete", "deleted": target}
+    if state["status"] == "unconfirmed":
+        return state
+    result = {"status": "failed", "reason": "Studio 未确认目标讨论已删除"}
+    if isinstance(error, WorkflowError):
+        result.update({"error": error.code, "reason": error.message})
+    elif error:
+        result["reason"] = "删除目标讨论的请求失败，回读仍发现原组件"
+    return result
 
 
-def _order_summaries(identity: CourseIdentity, studio: Any) -> tuple[list[dict[str, Any]], list[str]]:
-    course_id = identity["course_id"]
-    current = _index_tree(studio.get_course_structure(course_id), course_id)
-    units = [node for node in current.values() if node["category"] == "vertical" and node["name"].strip() == "赋能内容"]
-    results, publish = [], []
-    for unit in units:
-        locator = unit["id"]
-        siblings = [node for node in units if node["parent"] == unit["parent"]]
-        if len(siblings) != 1:
-            results.append({"vertical": locator, "status": "skipped", "reason": "目标赋能内容单元无法唯一定位"})
-            continue
-        try:
-            current = _index_tree(studio.get_course_structure(course_id), course_id)
-            summary_result = _move_unique_summary_to_end(identity, studio, locator, current)
-            if summary_result["changed"]:
-                publish.append(locator)
-            entry = {"vertical": locator, "status": summary_result["status"]}
-            if summary_result["reason"]:
-                entry["reason"] = ("本节要点缺失或不唯一" if summary_result["status"] == "skipped"
-                                    else summary_result["reason"])
-            if summary_result.get("error"):
-                entry["error"] = summary_result["error"]
-            results.append(entry)
-        except Exception as exc:
-            entry = {"vertical": locator, "status": "unconfirmed", "reason": "本节要点回读失败"}
-            if isinstance(exc, WorkflowError):
-                entry.update({"error": exc.code, "reason": exc.message})
-            results.append(entry)
-    return results, publish
+def _analysis_input(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Provide teaching content and course structure without quiz content."""
+    return {key: analysis[key] for key in ("identity", "studio", "runtime", "training", "inventory", "source_fingerprint")}
 
 
 def _apply_interaction(identity: CourseIdentity, studio: Any, item: dict[str, Any],
@@ -764,9 +921,9 @@ def _apply_interaction(identity: CourseIdentity, studio: Any, item: dict[str, An
     index = _index_tree(studio.get_course_structure(course_id), course_id)
     unit = index.get(item["vertical"])
     section = index.get(item["section"])
-    matches = [n for n in index.values() if n["category"] == "vertical" and n["parent"] == item["section"] and n["name"].strip() == "赋能内容"]
+    matches = [n for n in index.values() if n["category"] == "vertical" and n["parent"] == item["section"] and n["name"].strip() == "在线训战"]
     if not unit or not section or section["category"] != "sequential" or unit["parent"] != section["id"] or len(matches) != 1 or matches[0]["id"] != unit["id"]:
-        return {"id": item["id"], "status": "skipped", "reason": "目标赋能内容单元无法唯一定位"}
+        return {"id": item["id"], "status": "skipped", "reason": "目标在线训战单元无法唯一定位"}
     category, expected, matches_content = _interaction_spec(item)
     signature = hashlib.sha256(json.dumps({"unit": unit["id"], "fields": expected}, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     old = records.get(item["id"])
@@ -825,16 +982,233 @@ def _apply_interaction(identity: CourseIdentity, studio: Any, item: dict[str, An
             return result
     if not matches_content(studio.get_block(locator), expected):
         return {"id": item["id"], "vertical": unit["id"], "locator": locator, "status": "failed", "reason": "互动保存内容与方案不一致"}
-    current = _index_tree(studio.get_course_structure(course_id), course_id)
-    summary_result = _move_unique_summary_to_end(identity, studio, unit["id"], current)
     _record(path, records, item["id"], {"status": "configured", "signature": signature,
                                         "vertical": unit["id"], "locator": locator})
-    return {"id": item["id"], "locator": locator, "vertical": unit["id"], "status": "complete",
-            "summary": summary_result["status"], "summary_reason": summary_result["reason"]}
+    return {"id": item["id"], "locator": locator, "vertical": unit["id"], "status": "complete"}
+
+
+def _post_quiz_component(item: dict[str, Any], result: dict[str, Any], order: int,
+                         target: str | None) -> dict[str, Any]:
+    result.update({"section": item["section"], "type": item["type"], "order": order,
+                   "operation": "replace" if target else "supplement"})
+    if target:
+        result["replaced_discussion"] = target
+    return result
+
+
+def _post_quiz_placeholders(section: str, vertical: str | None, items: list[dict[str, Any]],
+                            reason: str, *, no_op: bool = False) -> list[dict[str, Any]]:
+    if items:
+        results = []
+        for order, item in enumerate(items, start=1):
+            result = {"id": item["id"], "section": section, "status": "skipped", "reason": reason,
+                      "type": item["type"], "order": order}
+            if vertical:
+                result["vertical"] = vertical
+            if no_op:
+                result["no_op"] = True
+            results.append(result)
+        return results
+    result = {"section": section, "status": "skipped", "reason": reason}
+    if vertical:
+        result["vertical"] = vertical
+    return [result]
+
+
+def _process_post_quiz_unit(identity: CourseIdentity, studio: Any, analysis: dict[str, Any],
+                            section: str, vertical: str, items: list[dict[str, Any]],
+                            path: Path, records: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    course_id = identity["course_id"]
+    unreadable = [item for item in analysis["inventory"] if item["parent"] == vertical
+                  and isinstance(item.get("saved"), dict) and item["saved"].get("unconfirmed")]
+    if unreadable:
+        results = _post_quiz_placeholders(section, vertical, items,
+                                          "在线训战中的既有互动无法读取，已跳过该小节")
+        results[0]["status"] = "unconfirmed"
+        error = unreadable[0]["saved"].get("error")
+        if error:
+            results[0]["error"] = error
+        return results, False
+    current = _index_tree(studio.get_course_structure(course_id), course_id)
+    key = _post_quiz_operation_key(vertical)
+    old_operation = records.get(key)
+    if old_operation:
+        target = old_operation.get("target")
+        if old_operation.get("section") != section:
+            return _post_quiz_placeholders(section, vertical, items, "续跑记录指向其他小节"), False
+        try:
+            operation, key = _start_post_quiz_operation(current, analysis, items, target, path, records)
+        except WorkflowError as exc:
+            return _post_quiz_placeholders(section, vertical, items, exc.message), False
+    else:
+        state = _post_quiz_target(current, section)
+        if state["status"] == "ambiguous":
+            return _post_quiz_placeholders(section, state.get("vertical", vertical), items,
+                                           state["reason"]), False
+        if state["status"] == "already_has_interaction":
+            if not items:
+                return [{"section": section, "vertical": vertical, "status": "complete",
+                         "reason": "题后已有非讨论互动且没有目标讨论，保留现状",
+                         "no_op": True}], False
+            return _post_quiz_placeholders(section, vertical, items,
+                                           "题后已有非讨论互动且没有目标讨论，保留现状",
+                                           no_op=True), False
+        if not items:
+            reason = ("互动方案未包含替换后的题后互动" if state["status"] == "replace"
+                      else "互动方案未为题后空位提供互动")
+            return _post_quiz_placeholders(section, vertical, [], reason), False
+        target = state.get("target") if state["status"] == "replace" else None
+        try:
+            operation, key = _start_post_quiz_operation(current, analysis, items, target, path, records)
+        except WorkflowError as exc:
+            return _post_quiz_placeholders(section, vertical, items, exc.message), False
+
+    changed = bool(operation.get("target") and operation.get("status") in {"deleted", "complete"})
+    if operation.get("target"):
+        deletion = _delete_post_quiz_discussion(identity, studio, operation, items, records, path, key)
+        if deletion["status"] != "complete":
+            changed = changed or operation.get("status") == "deleted"
+            results = []
+            for order, item in enumerate(items, start=1):
+                if order == 1:
+                    result = {"id": item["id"], "vertical": vertical, "section": section,
+                              "type": item["type"], "order": order,
+                              "status": deletion["status"], "reason": deletion["reason"],
+                              "replaced_discussion": operation["target"]}
+                    if deletion.get("error"):
+                        result["error"] = deletion["error"]
+                else:
+                    result = {"id": item["id"], "vertical": vertical, "section": section,
+                              "type": item["type"], "order": order, "status": "skipped",
+                              "reason": "目标讨论删除未确认，未创建后续互动",
+                              "replaced_discussion": operation["target"]}
+                results.append(result)
+            return results, changed
+        changed = True
+
+    results = []
+    for order, item in enumerate(items, start=1):
+        try:
+            current = _index_tree(studio.get_course_structure(course_id), course_id)
+            state = _verify_post_quiz_operation(current, operation, items, records, path, key)
+        except Exception as exc:
+            state = {"status": "unconfirmed", "reason": "题后位置回读失败"}
+            if isinstance(exc, WorkflowError):
+                state.update({"error": exc.code, "reason": exc.message})
+        if state["status"] != "ready":
+            result = {"id": item["id"], "vertical": vertical, "section": section,
+                      "type": item["type"], "order": order, "status": state["status"],
+                      "reason": state["reason"]}
+            results.append(result)
+            remaining = items[order:]
+            if remaining:
+                results.extend(_post_quiz_placeholders(section, vertical, remaining,
+                                                       "此前互动未完成，未创建后续互动"))
+            return results, changed
+        result = _apply_interaction(identity, studio, item, path, records)
+        result = _post_quiz_component(item, result, order, operation.get("target"))
+        results.append(result)
+        if result["status"] != "complete":
+            remaining = items[order:]
+            if remaining:
+                results.extend(_post_quiz_placeholders(section, vertical, remaining,
+                                                       "此前互动未完成，未创建后续互动"))
+            changed = changed or bool(_created_interaction_locators(items[:order], records))
+            return results, changed
+        changed = True
+
+    operation["status"] = "complete"
+    _record(path, records, key, operation)
+    return results, changed
+
+
+def _process_post_quiz_sections(identity: CourseIdentity, studio: Any, analysis: dict[str, Any],
+                                interactions: list[dict[str, Any]], path: Path,
+                                records: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in interactions:
+        grouped.setdefault(item["vertical"], []).append(item)
+    snapshot = analysis["studio"]
+    sections = [node["id"] for node in snapshot.values() if node["category"] == "sequential"]
+    components: list[dict[str, Any]] = []
+    changed: dict[str, list[str]] = {}
+    for section in sections:
+        units = [node for node in snapshot.values() if node["category"] == "vertical"
+                 and node["parent"] == section and node["name"].strip() == "在线训战"]
+        section_items = [item for item in interactions if item["section"] == section]
+        if not units:
+            components.extend(_post_quiz_placeholders(section, None, section_items,
+                                                       "小节中没有在线训战单元"))
+            continue
+        if len(units) != 1:
+            components.extend(_post_quiz_placeholders(section, None, section_items,
+                                                       "在线训战单元无法唯一定位"))
+            continue
+        vertical = units[0]["id"]
+        items = grouped.get(vertical, [])
+        if not items and _post_quiz_operation_key(vertical) in records:
+            components.extend(_post_quiz_placeholders(section, vertical, [],
+                                                       "续跑方案缺少已开始操作的互动"))
+            continue
+        try:
+            results, modified = _process_post_quiz_unit(identity, studio, analysis, section, vertical,
+                                                        items, path, records)
+        except Exception as exc:
+            status = ("failed" if isinstance(exc, WorkflowError)
+                      and exc.code in {"authentication", "permission", "invalid_plan"}
+                      else "unconfirmed")
+            reason = exc.message if isinstance(exc, WorkflowError) else "题后互动处理或回读失败"
+            results = _post_quiz_placeholders(section, vertical, items, reason)
+            results[0]["status"] = status
+            if isinstance(exc, WorkflowError):
+                results[0]["error"] = exc.code
+            for result in results[1:]:
+                result["reason"] = "此前互动未完成，未创建后续互动"
+            operation = records.get(_post_quiz_operation_key(vertical))
+            modified = bool(isinstance(operation, dict)
+                            and (operation.get("target")
+                                 and operation.get("status") in {"deleted", "complete"}))
+            modified = modified or bool(_created_interaction_locators(items, records))
+        components.extend(results)
+        if modified:
+            changed.setdefault(section, []).append(vertical)
+
+    for vertical, items in grouped.items():
+        failures = [item for item in components if item.get("vertical") == vertical
+                    and item.get("status") == "failed"]
+        if not failures or failures[0].get("error") in {"authentication", "permission", "invalid_plan"}:
+            continue
+        section = items[0]["section"]
+        try:
+            retry_results, modified = _process_post_quiz_unit(
+                identity, studio, analysis, section, vertical, items, path, records,
+            )
+        except Exception as exc:
+            retry_results = _post_quiz_placeholders(
+                section, vertical, items,
+                exc.message if isinstance(exc, WorkflowError) else "题后互动重试或回读失败",
+            )
+            retry_results[0]["status"] = ("failed" if isinstance(exc, WorkflowError)
+                                           and exc.code in {"authentication", "permission", "invalid_plan"}
+                                           else "unconfirmed")
+            modified = bool(_created_interaction_locators(items, records))
+        for result in retry_results:
+            result["attempts"] = 2
+        positions = [index for index, item in enumerate(components) if item.get("vertical") == vertical]
+        if positions:
+            first = positions[0]
+            components = [item for item in components if item.get("vertical") != vertical]
+            components[first:first] = retry_results
+        if modified:
+            changed.setdefault(section, [])
+            if vertical not in changed[section]:
+                changed[section].append(vertical)
+    return components, changed
 
 
 def _training_unit_report(identity: CourseIdentity, studio: Any,
-                          units: list[dict[str, Any]]) -> tuple[list[str], list[str], dict[str, str] | None]:
+                          units: list[dict[str, Any]], original_index: dict[str, Any],
+                          records: dict[str, Any]) -> tuple[list[str], list[str], dict[str, str] | None]:
     """Report whether each original training unit remains in its original place."""
     try:
         current = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
@@ -846,10 +1220,43 @@ def _training_unit_report(identity: CourseIdentity, studio: Any,
     for unit in units:
         locator = unit["id"]
         actual = current.get(locator)
-        if actual is None or any(actual.get(key) != unit.get(key) for key in ("category", "parent", "name")):
+        operation = records.get(_post_quiz_operation_key(locator))
+        target = operation.get("target") if isinstance(operation, dict) else None
+        if (actual is None or any(actual.get(key) != unit.get(key) for key in ("category", "parent", "name"))
+                or not actual.get("children_known")):
             unconfirmed.append(locator)
-        else:
+            continue
+        expected = [child for child in unit.get("children", []) if child != target]
+        if (target in actual["children"] or actual["children"][:len(expected)] != expected):
+            unconfirmed.append(locator)
+            continue
+        created = {record.get("locator") for record in records.values()
+                   if isinstance(record, dict) and record.get("vertical") == locator
+                   and record.get("status") in {"created", "configured"}
+                   and isinstance(record.get("locator"), str)}
+        extra = actual["children"][len(expected):]
+        if any(child not in created for child in extra):
+            unconfirmed.append(locator)
+            continue
+
+        pending = list(unit.get("children", []))
+        valid = True
+        while pending:
+            child = pending.pop()
+            if child == target:
+                continue
+            before = original_index.get(child)
+            after = current.get(child)
+            if (not before or not after
+                    or any(before.get(key) != after.get(key)
+                           for key in ("category", "parent", "name", "children"))):
+                valid = False
+                break
+            pending.extend(before["children"])
+        if valid:
             preserved.append(locator)
+        else:
+            unconfirmed.append(locator)
     return preserved, unconfirmed, None
 
 
@@ -881,6 +1288,8 @@ def _published_target_status(live: dict[str, dict[str, Any]], published: dict[st
     if not public or public["parent"] != expected_parent_id:
         return "failed" if expected_parent_omits_target() else "unconfirmed"
     if public["category"] != saved["category"]:
+        return "unconfirmed"
+    if saved["category"] == "sequential" and not public["children_known"]:
         return "unconfirmed"
     flags_failed = public.get("published") is False or public.get("has_changes") is True
     flags_complete = public.get("published") is True and public.get("has_changes") is False
@@ -936,6 +1345,13 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
         if isinstance(exc, WorkflowError):
             result.update({"error": exc.code, "reason": exc.message})
         return result
+
+    incomplete_sections = [locator for locator in publishers
+                           if live.get(locator, {}).get("category") == "sequential"
+                           and (not published.get(locator) or not published[locator]["children_known"])]
+    if incomplete_sections:
+        return {"status": "unconfirmed", "attempts": attempts,
+                "reason": "发布大纲未返回完整的小节组件列表"}
 
     states, read_errors = read_states(published)
     if all(state == "complete" for state in states.values()):
@@ -994,6 +1410,69 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
     return {"status": "unconfirmed", "attempts": attempts, "reason": "发布状态无法确认"}
 
 
+def _publish_post_quiz_sections(identity: CourseIdentity, studio: Any,
+                                changed_sections: dict[str, list[str]]) -> list[dict[str, Any]]:
+    publications = []
+    course_id = identity["course_id"]
+    for section, verticals in changed_sections.items():
+        try:
+            live = _index_tree(studio.get_course_structure(course_id), course_id)
+            section_node = live.get(section)
+            if not section_node or section_node["category"] != "sequential":
+                publications.append({"section": section, "status": "skipped",
+                                     "reason": "受影响的小节无法确认", "verticals": []})
+                continue
+            publishers = {section: lambda locator=section: studio.publish_sequential(locator)}
+            for vertical in verticals:
+                node = live.get(vertical)
+                if (not node or node["category"] != "vertical" or node["parent"] != section
+                        or node["name"].strip() != "在线训战"):
+                    raise WorkflowError("structure_incomplete", "受影响的在线训战单元无法确认。")
+                publishers[vertical] = lambda locator=vertical: studio.publish_vertical(locator)
+            verified = _publish_and_verify(identity, studio, live, publishers)
+            entry = {"section": section, "status": verified["status"],
+                     "vertical": verticals[0] if len(verticals) == 1 else None,
+                     "attempts": max(verified["attempts"].values(), default=0),
+                     "publish_attempts": verified["attempts"], "verticals": []}
+            for key in ("error", "reason", "errors"):
+                if key in verified:
+                    entry[key] = verified[key]
+            try:
+                final_live = _index_tree(studio.get_course_structure(course_id), course_id)
+                published = _index_tree(studio.get_course_publication_structure(course_id),
+                                        course_id, publication=True)
+                section_status = _published_target_status(final_live, published, section)
+                if section_status != "complete" and entry["status"] != "unconfirmed":
+                    entry["status"] = section_status
+                for vertical in verticals:
+                    rendered, read_error = _rendered_children(studio, identity, vertical)
+                    vertical_status = ("unconfirmed" if read_error else
+                                       _published_target_status(final_live, published, vertical, rendered))
+                    vertical_result = {"vertical": vertical, "status": vertical_status}
+                    if read_error:
+                        vertical_result.update(read_error)
+                    entry["verticals"].append(vertical_result)
+                    if vertical_status != "complete" and entry["status"] != "unconfirmed":
+                        entry["status"] = ("failed" if vertical_status == "failed" else "unconfirmed")
+            except Exception as exc:
+                entry["status"] = "unconfirmed"
+                entry["reason"] = "发布后的小节或学员端顺序回读失败"
+                if isinstance(exc, WorkflowError):
+                    entry.update({"error": exc.code, "reason": exc.message})
+                entry["verticals"] = [{"vertical": vertical, "status": "unconfirmed"}
+                                       for vertical in verticals]
+            publications.append(entry)
+        except Exception as exc:
+            entry = {"section": section, "status": "unconfirmed",
+                     "reason": "发布状态回读失败",
+                     "verticals": [{"vertical": vertical, "status": "unconfirmed"}
+                                   for vertical in verticals]}
+            if isinstance(exc, WorkflowError):
+                entry.update({"error": exc.code, "reason": exc.message})
+            publications.append(entry)
+    return publications
+
+
 def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_root: Path) -> dict[str, Any]:
     """Run the public course workflow with host MCP, Studio and planning adapters."""
     try:
@@ -1015,68 +1494,27 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         _validate_resume(interactions, previous_plan, actions)
         _atomic_json(directory / "plan.json", {"analysis": proposed})
 
-        def apply(item: dict[str, Any]) -> dict[str, Any]:
-            try:
-                return _apply_interaction(identity, studio, item, actions_path, actions)
-            except Exception as exc:
-                record = actions.get(item["id"])
-                status = "unconfirmed" if isinstance(record, dict) and record.get("status") in {"creating", "created", "configured"} else "failed"
-                result = {"id": item["id"], "vertical": item["vertical"], "status": status,
-                          "reason": "互动处理或回读失败"}
-                if isinstance(exc, WorkflowError):
-                    result.update({"error": exc.code, "reason": exc.message})
-                return result
+        components, changed_sections = _process_post_quiz_sections(
+            identity, studio, analysis, interactions, actions_path, actions,
+        )
+        publications = _publish_post_quiz_sections(identity, studio, changed_sections)
 
-        components = [apply(item) for item in interactions]
-        for index, component in enumerate(components):
-            if component["status"] == "failed" or component.get("summary") == "unconfirmed":
-                components[index] = apply(interactions[index])
-        try:
-            summaries, reordered = _order_summaries(identity, studio)
-        except Exception:
-            summaries, reordered = [{"status": "unconfirmed", "reason": "要点顺序无法回读"}], []
-
-        publications = []
-        targets_to_publish = [item.get("vertical") for item in components if item.get("vertical")] + reordered
-        for vertical in dict.fromkeys(targets_to_publish):
-            try:
-                tree = _index_tree(studio.get_course_structure(identity["course_id"]), identity["course_id"])
-                targets = [item for item in interactions if item["vertical"] == vertical]
-                unit = tree.get(vertical)
-                if not unit or unit["category"] != "vertical" or any(unit["parent"] != item["section"] for item in targets):
-                    publications.append({"vertical": vertical, "status": "skipped", "reason": "目标单元无法确认"})
-                    continue
-                siblings = [node for node in tree.values()
-                            if node["category"] == "vertical" and node["parent"] == unit["parent"]
-                            and node["name"].strip() == "赋能内容"]
-                if len(siblings) != 1 or siblings[0]["id"] != vertical:
-                    publications.append({"vertical": vertical, "status": "skipped", "reason": "目标单元无法唯一定位"})
-                    continue
-                verified = _publish_and_verify(identity, studio, tree,
-                                               {vertical: lambda: studio.publish_vertical(vertical)})
-                entry = {"vertical": vertical, "status": verified["status"],
-                         "attempts": verified["attempts"].get(vertical, 0)}
-                for key in ("error", "reason", "errors"):
-                    if key in verified:
-                        entry[key] = verified[key]
-                publications.append(entry)
-            except Exception as exc:
-                entry = {"vertical": vertical, "status": "unconfirmed", "reason": "发布状态回读失败"}
-                if isinstance(exc, WorkflowError):
-                    entry.update({"error": exc.code, "reason": exc.message})
-                publications.append(entry)
-
-        preserved, unconfirmed, unit_read_error = _training_unit_report(identity, studio, analysis["training"])
+        preserved, unconfirmed, unit_read_error = _training_unit_report(
+            identity, studio, analysis["training"], analysis["studio"], actions,
+        )
         training_units = {"preserved": preserved, "unconfirmed": unconfirmed}
         if unit_read_error:
             training_units["read_error"] = unit_read_error
-        status = "complete" if (not unconfirmed and not unit_read_error
-                                and all(item["status"] == "complete"
-                                        and item.get("summary", "complete") == "complete"
-                                        for item in components + publications + summaries)) else "partial"
+        components_complete = all(item["status"] == "complete" or item.get("no_op") for item in components)
+        status = "complete" if (not unconfirmed and not unit_read_error and components_complete
+                                and all(item["status"] == "complete" for item in publications)) else "partial"
+        learner_view = ("not_required" if not publications else
+                        "complete" if all(item.get("verticals") and
+                                          all(vertical["status"] == "complete" for vertical in item["verticals"])
+                                          for item in publications) else "unconfirmed")
         result = {"status": status, "course_id": identity["course_id"], "components": components,
-                  "publications": publications, "summaries": summaries, "training_units": training_units,
-                  "work_dir": str(directory), "learner_view": "unconfirmed"}
+                  "publications": publications, "training_units": training_units,
+                  "work_dir": str(directory), "learner_view": learner_view}
         _atomic_json(directory / "result.json", result)
         return result
     except WorkflowError as exc:

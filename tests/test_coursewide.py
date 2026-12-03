@@ -11,7 +11,8 @@ from scripts.studio import StudioClient
 from scripts import nlm_course_polish
 from tests.helpers import learner_vertical_html
 from tests.test_studio_protocol import Response, StudioTransport
-from tests.test_workflow import CHAPTER, COURSE, DISCUSSION, PROBLEM, SECTION, FakeMCP, FakeStudio, URL, UNIT, analysis_plan, loc, node
+from tests.test_workflow import (CHAPTER, DISCUSSION, POST_QUIZ_DISCUSSION, PROBLEM, SECTION,
+                                 TRAINING, FakeMCP, FakeStudio, URL, UNIT, analysis_plan, loc, node)
 
 
 class CoursewideStudio(FakeStudio):
@@ -34,6 +35,9 @@ class CoursewideStudio(FakeStudio):
 
 SECTION_2 = loc("sequential", "section2")
 UNIT_2 = loc("vertical", "teaching2")
+TRAINING_2 = loc("vertical", "training2")
+PROBLEM_2 = loc("problem", "problem2")
+POST_QUIZ_DISCUSSION_2 = loc("discussion", "post_quiz_discussion2")
 LESSON_2 = loc("html", "lesson2")
 SUMMARY_2 = loc("html", "summary2")
 
@@ -42,15 +46,21 @@ class TwoUnitsStudio(CoursewideStudio):
     def __init__(self):
         super().__init__()
         self.find(CHAPTER)["child_info"]["children"].append(node(SECTION_2, "Lesson 2", [
-            node(UNIT_2, "赋能内容", [node(LESSON_2, "讲解"), node(SUMMARY_2, "本节要点")])
+            node(UNIT_2, "赋能内容", [node(LESSON_2, "讲解"), node(SUMMARY_2, "本节要点")]),
+            node(TRAINING_2, "在线训战", [node(PROBLEM_2, "原题"),
+                                           node(POST_QUIZ_DISCUSSION_2, "题后固定讨论")]),
         ]))
+        self.blocks[POST_QUIZ_DISCUSSION_2] = {
+            "id": POST_QUIZ_DISCUSSION_2, "metadata": {"display_name": "题后固定讨论"},
+        }
 
 
 class TwoUnitsMCP(FakeMCP):
     def get_runtime_course_content(self, tenant, course_id):
         result = super().get_runtime_course_content(tenant, course_id)
         result["chapters"][0]["sections"].append({"block_location": SECTION_2, "name": "Lesson 2", "verticals": [
-            {"block_location": UNIT_2, "name": "赋能内容", "blocks": [{"name": "讲解", "text": "Collect evidence."}, {"name": "本节要点", "text": "Review evidence."}]}
+            {"block_location": UNIT_2, "name": "赋能内容", "blocks": [{"name": "讲解", "text": "Collect evidence."}, {"name": "本节要点", "text": "Review evidence."}]},
+            {"block_location": TRAINING_2, "name": "在线训战", "blocks": []},
         ]})
         return result
 
@@ -60,60 +70,8 @@ def two_units_plan(analysis):
     result["course_analysis"]["sections"].append({"section": SECTION_2, "goal": "Collect evidence",
                                                     "importance": "普通", "basis": "The second lesson explains evidence."})
     result["interactions"].append({**result["interactions"][0], "id": "second-poll", "section": SECTION_2,
-                                   "vertical": UNIT_2, "title": "第二节投票"})
+                                   "vertical": TRAINING_2, "title": "第二节投票"})
     return result
-
-
-def publish_without_interactions(analysis):
-    return {
-        "source_fingerprint": analysis["source_fingerprint"],
-        "course_analysis": {"facts": ["原题需要人工核对"], "inferences": [], "sections": [
-            {"section": SECTION, "goal": "核对课程内容", "importance": "重点", "basis": "课程现有教学内容。"},
-        ]},
-        "interactions": [],
-    }
-
-
-class UnknownLiveChildrenStudio(FakeStudio):
-    def __init__(self, *, publish_success_after=None, published_before=None):
-        super().__init__()
-        self.blocks[PROBLEM]["data"] = ""
-        self.publish_success_after = publish_success_after
-        self.publish_calls = 0
-        self.hide_children_after_reorder = False
-        if published_before:
-            self.published[UNIT] = published_before
-
-    def get_course_structure(self, course_id):
-        tree = super().get_course_structure(course_id)
-        if self.hide_children_after_reorder:
-            def hide_target(item):
-                if item["id"] == UNIT:
-                    item.pop("child_info", None)
-                    item["has_children"] = True
-                    return
-                for child in item.get("child_info", {}).get("children", []):
-                    hide_target(child)
-
-            hide_target(tree)
-        return tree
-
-    def reorder_children(self, parent, children):
-        super().reorder_children(parent, children)
-        if parent == UNIT:
-            self.hide_children_after_reorder = True
-
-    def publish_vertical(self, locator):
-        if locator == UNIT:
-            self.publish_calls += 1
-            if self.publish_success_after is None or self.publish_calls < self.publish_success_after:
-                return
-        super().publish_vertical(locator)
-
-
-def run_with_unknown_live_children(tmp_path, studio):
-    return run_course(URL, mcp=FakeMCP(), studio=studio, analyze=publish_without_interactions,
-                      work_root=tmp_path)
 
 
 def test_course_saves_survey_prompt_questions_and_scale(tmp_path):
@@ -136,7 +94,7 @@ def test_course_saves_survey_prompt_questions_and_scale(tmp_path):
     assert "请评估以下做法，真实案例请脱敏。" in saved["display_name"]
     assert [row["label"] for row in saved["questions"]] == ["核对客户原话", "比较现场证据"]
     assert [answer["label"] for answer in saved["answers"]] == ["1 分", "2 分", "3 分", "4 分", "5 分"]
-    assert studio.published[UNIT] == {"published": True, "has_changes": False}
+    assert studio.published[TRAINING] == {"published": True, "has_changes": False}
 
 
 def test_survey_with_missing_saved_prompt_is_reported_failed(tmp_path):
@@ -158,7 +116,7 @@ def test_survey_with_missing_saved_prompt_is_reported_failed(tmp_path):
 
     assert result["status"] == "partial"
     assert result["components"][0]["status"] == "failed"
-    assert studio.published[UNIT]["published"]
+    assert studio.published[TRAINING]["published"]
     assert len(studio.created) == 1
 
 
@@ -202,7 +160,7 @@ def test_course_reads_survey_fields_from_actual_studio_response_shape(tmp_path):
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
 
     assert result["status"] == "complete"
-    assert course.published[UNIT]["published"]
+    assert course.published[TRAINING]["published"]
     assert "衡量客户需求，请脱敏。" in course.get_block(course.created[0])["metadata"]["display_name"]
 
 
@@ -222,7 +180,7 @@ def test_course_saves_the_complete_discussion_question(tmp_path):
     assert result["status"] == "complete"
     saved = studio.blocks[studio.created[0]]["metadata"]
     assert "分享如何判断客户需求，并对真实案例脱敏。" in saved["display_name"]
-    assert studio.published[UNIT]["published"]
+    assert studio.published[TRAINING]["published"]
 
 
 def test_course_writes_and_reads_discussion_through_studio_handler(tmp_path):
@@ -252,7 +210,7 @@ def test_course_writes_and_reads_discussion_through_studio_handler(tmp_path):
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
     assert result["status"] == "complete"
     assert "讨论客户需求并脱敏。" in course.get_block(course.created[0])["metadata"]["display_name"]
-    assert course.published[UNIT]["published"]
+    assert course.published[TRAINING]["published"]
 
 
 def test_course_saves_both_debate_views_and_boundaries(tmp_path):
@@ -276,7 +234,7 @@ def test_course_saves_both_debate_views_and_boundaries(tmp_path):
     assert "讨论时请对真实案例脱敏。" in saved["debate_title"]
     assert (saved["positive_title"], saved["positive_description"]) == ("先访谈", "先了解客户背景。")
     assert (saved["negative_title"], saved["negative_description"]) == ("先核对证据", "先验证已有证据。")
-    assert studio.published[UNIT]["published"]
+    assert studio.published[TRAINING]["published"]
 
 
 def test_course_reads_debate_fields_from_studio_editor(tmp_path):
@@ -337,7 +295,7 @@ def test_same_saved_plan_can_resume_after_its_own_interaction_and_sorting(tmp_pa
     assert first["status"] == "complete"
     assert second["status"] == "complete"
     assert len(studio.created) == 1
-    assert studio.published[UNIT]["published"]
+    assert studio.published[TRAINING]["published"]
 
 
 def test_cli_can_resume_directly_from_the_saved_plan(tmp_path, monkeypatch, capsys):
@@ -471,7 +429,7 @@ def test_saved_plan_keeps_unconfirmed_creation_and_resumes_other_units_without_d
     class TimeoutAfterFirstCreate(TwoUnitsStudio):
         def create_block(self, parent, category):
             locator = super().create_block(parent, category)
-            if parent == UNIT:
+            if parent == TRAINING:
                 raise TimeoutError("response lost")
             return locator
 
@@ -497,7 +455,7 @@ def test_saved_plan_keeps_unconfirmed_creation_and_resumes_other_units_without_d
     recovered = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
     assert recovered["status"] == "complete"
     assert len(studio.created) == 2
-    assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
+    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
 
 
 def test_unconfirmed_creation_survives_other_interactions_in_the_same_unit(tmp_path):
@@ -522,8 +480,8 @@ def test_unconfirmed_creation_survives_other_interactions_in_the_same_unit(tmp_p
     second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
 
     assert first["status"] == second["status"] == "partial"
-    assert [item["status"] for item in second["components"]] == ["unconfirmed", "complete"]
-    assert len(studio.created) == 2
+    assert [item["status"] for item in second["components"]] == ["unconfirmed", "skipped"]
+    assert len(studio.created) == 1
     studio.blocks[studio.created[0]]["metadata"] = {
         "display_name": "现场判断", "question": "工作中如何验证客户需求？真实案例请脱敏。",
         "answers": [{"label": "询问客户"}, {"label": "核对证据"}, {"label": "直接猜测"}],
@@ -537,7 +495,7 @@ def test_unconfirmed_creation_survives_other_interactions_in_the_same_unit(tmp_p
 def test_failed_component_retries_after_other_units_and_both_are_published(tmp_path):
     class RetryAfterOtherUnit(TwoUnitsStudio):
         def configure_poll(self, parent, locator, fields):
-            if parent == UNIT and len(self.created) < 2:
+            if parent == TRAINING and len(self.created) < 2:
                 raise RuntimeError("temporary configuration failure")
             super().configure_poll(parent, locator, fields)
 
@@ -547,7 +505,7 @@ def test_failed_component_retries_after_other_units_and_both_are_published(tmp_p
     assert result["status"] == "complete"
     assert len(studio.created) == 2
     assert all(studio.blocks[locator]["metadata"]["question"] for locator in studio.created)
-    assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
+    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
 
 
 def test_confirmed_publish_failure_is_retried_once_and_reconciled(tmp_path):
@@ -557,7 +515,7 @@ def test_confirmed_publish_failure_is_retried_once_and_reconciled(tmp_path):
             self.publish_calls = 0
 
         def publish_vertical(self, locator):
-            if locator == UNIT:
+            if locator == TRAINING:
                 self.publish_calls += 1
                 if self.publish_calls == 1:
                     return
@@ -566,37 +524,10 @@ def test_confirmed_publish_failure_is_retried_once_and_reconciled(tmp_path):
     studio = PublishSucceedsSecondTime()
     result = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
 
-    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == TRAINING)
     assert publication["status"] == "complete"
     assert publication["attempts"] == 2
     assert studio.publish_calls == 2
-
-
-@pytest.mark.parametrize(
-    ("publish_success_after", "expected_status"),
-    [(2, "unconfirmed"), (None, "failed")],
-)
-def test_explicit_publish_failure_retries_once_when_live_children_are_unknown(
-        tmp_path, publish_success_after, expected_status):
-    studio = UnknownLiveChildrenStudio(publish_success_after=publish_success_after)
-
-    result = run_with_unknown_live_children(tmp_path, studio)
-
-    publication = result["publications"][0]
-    assert publication["status"] == expected_status
-    assert publication["attempts"] == 2
-    assert studio.publish_calls == 2
-
-
-def test_successful_publish_flags_with_unknown_live_children_are_unconfirmed_without_retry(tmp_path):
-    studio = UnknownLiveChildrenStudio(published_before={"published": True, "has_changes": False})
-
-    result = run_with_unknown_live_children(tmp_path, studio)
-
-    publication = result["publications"][0]
-    assert publication["status"] == "unconfirmed"
-    assert publication["attempts"] == 0
-    assert studio.publish_calls == 0
 
 
 def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
@@ -619,7 +550,7 @@ def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
     second = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
 
     assert first["status"] == "complete"
-    assert first_calls == [UNIT, UNIT_2]
+    assert first_calls == [TRAINING, TRAINING_2]
     assert studio.publish_calls == first_calls
     assert all(entry["attempts"] == 0 for entry in second["publications"])
 
@@ -633,7 +564,7 @@ def test_publish_retries_when_readback_confirms_child_mismatch(tmp_path, readbac
 
         def get_learner_block(self, locator):
             children = [child["id"] for child in self.find(locator)["child_info"]["children"]]
-            if locator == UNIT and self.publish_calls == 1:
+            if locator == TRAINING and self.publish_calls == 1:
                 if readback_issue == "missing":
                     children.pop(0)
                 else:
@@ -641,14 +572,14 @@ def test_publish_retries_when_readback_confirms_child_mismatch(tmp_path, readbac
             return learner_vertical_html(locator, children)
 
         def publish_vertical(self, locator):
-            if locator == UNIT:
+            if locator == TRAINING:
                 self.publish_calls += 1
             super().publish_vertical(locator)
 
     studio = WrongLearnerOrderOnce()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == TRAINING)
     assert publication["status"] == "complete"
     assert publication["attempts"] == 2
     assert studio.publish_calls == 2
@@ -673,7 +604,7 @@ def test_learner_read_timeout_after_publish_is_unconfirmed_without_retry(tmp_pat
     studio = LearnerReadTimesOut()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == TRAINING)
     assert publication["status"] == "unconfirmed"
     assert publication["attempts"] == 1
     assert publication["error"] == "timeout"
@@ -701,7 +632,7 @@ def test_explicit_studio_failure_retries_once_when_learner_read_is_uncertain(tmp
     studio = PublishStillPendingOnce()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == TRAINING)
     assert publication["status"] == "complete"
     assert publication["attempts"] == 2
     assert studio.publish_calls == 2
@@ -733,7 +664,7 @@ def test_nested_vert_markup_is_not_counted_as_a_direct_child(tmp_path):
     studio = NestedChildMarkup()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == TRAINING)
     assert publication["status"] == "complete"
     assert publication["attempts"] == 1
     assert studio.publish_calls == 1
@@ -761,7 +692,7 @@ def test_empty_or_duplicate_learner_response_is_unconfirmed_without_retry(tmp_pa
     studio = DuplicateChildMarkup()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    publication = next(entry for entry in result["publications"] if entry["vertical"] == UNIT)
+    publication = next(entry for entry in result["publications"] if entry["vertical"] == TRAINING)
     assert publication["status"] == "unconfirmed"
     assert publication["attempts"] == 1
     expected_reason = "响应为空" if response_issue == "empty" else "结构不完整"
@@ -808,7 +739,7 @@ def test_missing_target_under_incomplete_published_parent_is_unconfirmed_without
 def test_still_failing_component_is_reported_and_its_unit_is_published(tmp_path):
     class PersistentlyFailing(TwoUnitsStudio):
         def configure_poll(self, parent, locator, fields):
-            if parent == UNIT:
+            if parent == TRAINING:
                 raise WorkflowError("permission", "无法保存")
             super().configure_poll(parent, locator, fields)
 
@@ -817,7 +748,7 @@ def test_still_failing_component_is_reported_and_its_unit_is_published(tmp_path)
 
     assert result["status"] == "partial"
     assert [component["status"] for component in result["components"]] == ["failed", "complete"]
-    assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
+    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
     assert len(studio.created) == 2
 
 
@@ -844,8 +775,8 @@ def test_unconfirmed_publication_does_not_block_other_units(tmp_path):
 
     assert result["status"] == "partial"
     assert [entry["status"] for entry in result["publications"]] == ["unconfirmed", "complete"]
-    assert UNIT not in studio.published and studio.published[UNIT_2]["published"]
-    assert studio.publish_calls == [UNIT_2]
+    assert TRAINING not in studio.published and studio.published[TRAINING_2]["published"]
+    assert studio.publish_calls == [TRAINING_2]
 
 
 def test_publish_readback_failure_is_unconfirmed_without_retry(tmp_path):
@@ -874,7 +805,7 @@ def test_publish_readback_failure_is_unconfirmed_without_retry(tmp_path):
 def test_publication_permission_failure_is_reported_and_other_unit_is_published(tmp_path):
     class PublicationForbidden(TwoUnitsStudio):
         def publish_vertical(self, locator):
-            if locator == UNIT:
+            if locator == TRAINING:
                 raise WorkflowError("permission", "该单元无发布权限")
             super().publish_vertical(locator)
 
@@ -884,7 +815,7 @@ def test_publication_permission_failure_is_reported_and_other_unit_is_published(
     assert result["status"] == "partial"
     assert result["publications"][0]["status"] == "failed"
     assert result["publications"][0]["error"] == "permission"
-    assert studio.published[UNIT_2]["published"]
+    assert studio.published[TRAINING_2]["published"]
 
 
 def test_ambiguous_target_is_skipped_while_other_unit_is_processed(tmp_path):
@@ -893,12 +824,12 @@ def test_ambiguous_target_is_skipped_while_other_unit_is_processed(tmp_path):
     class AmbiguousStudio(TwoUnitsStudio):
         def __init__(self):
             super().__init__()
-            self.find(SECTION)["child_info"]["children"].append(node(duplicate, "赋能内容", []))
+            self.find(SECTION)["child_info"]["children"].append(node(duplicate, "在线训战", []))
 
     class AmbiguousMCP(TwoUnitsMCP):
         def get_runtime_course_content(self, tenant, course_id):
             result = super().get_runtime_course_content(tenant, course_id)
-            result["chapters"][0]["sections"][0]["verticals"].append({"block_location": duplicate, "name": "赋能内容", "blocks": []})
+            result["chapters"][0]["sections"][0]["verticals"].append({"block_location": duplicate, "name": "在线训战", "blocks": []})
             return result
 
     studio = AmbiguousStudio()
@@ -906,8 +837,48 @@ def test_ambiguous_target_is_skipped_while_other_unit_is_processed(tmp_path):
 
     assert result["status"] == "partial"
     assert [item["status"] for item in result["components"]] == ["skipped", "complete"]
-    assert len(studio.created) == 1 and studio.published[UNIT_2]["published"]
-    assert UNIT not in studio.published and duplicate not in studio.published
+    assert len(studio.created) == 1 and studio.published[TRAINING_2]["published"]
+    assert TRAINING not in studio.published and duplicate not in studio.published
+
+
+def test_section_read_failure_does_not_block_later_section_and_recovers(tmp_path):
+    class FirstSectionReadFailsOnce(TwoUnitsStudio):
+        def __init__(self):
+            super().__init__()
+            self.structure_reads = 0
+
+        def get_course_structure(self, course_id):
+            self.structure_reads += 1
+            if self.structure_reads == 2:
+                raise WorkflowError("network", "第一节结构回读失败")
+            return super().get_course_structure(course_id)
+
+    studio = FirstSectionReadFailsOnce()
+    saved_plan = None
+
+    def first_analysis(analysis):
+        nonlocal saved_plan
+        saved_plan = two_units_plan(analysis)
+        return saved_plan
+
+    first = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=first_analysis, work_root=tmp_path)
+
+    assert first["status"] == "partial"
+    assert [component["status"] for component in first["components"]] == ["unconfirmed", "complete"]
+    assert [publication["section"] for publication in first["publications"]] == [SECTION_2]
+    assert len(studio.created) == 1
+    assert studio.created[0] in [child["id"] for child in studio.find(TRAINING_2)["child_info"]["children"]]
+    assert studio.published[TRAINING_2]["published"] and SECTION_2 in studio.published
+    assert SECTION not in studio.published and TRAINING not in studio.published
+    assert studio.deleted == [POST_QUIZ_DISCUSSION_2]
+
+    recovered = run_course(URL, mcp=TwoUnitsMCP(), studio=studio,
+                           analyze=lambda _: saved_plan, work_root=tmp_path)
+
+    assert recovered["status"] == "complete"
+    assert len(studio.created) == 2
+    assert studio.deleted == [POST_QUIZ_DISCUSSION_2, POST_QUIZ_DISCUSSION]
+    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
 
 
 def test_unreadable_component_does_not_block_other_units_or_publication(tmp_path):
@@ -930,7 +901,7 @@ def test_unreadable_component_does_not_block_other_units_or_publication(tmp_path
     assert result["status"] == "partial"
     assert [component["status"] for component in result["components"]] == ["unconfirmed", "complete"]
     assert len(studio.created) == 2
-    assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
+    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
     rerun = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
     assert rerun["status"] == "partial"
     assert [component["status"] for component in rerun["components"]] == ["unconfirmed", "complete"]
@@ -954,7 +925,7 @@ def test_course_saves_word_cloud_instructions_and_input_count(tmp_path):
     saved = studio.blocks[studio.created[0]]["metadata"]
     assert saved["instructions"] == "写出三个脱敏的需求关键词。"
     assert saved["num_inputs"] == 3
-    assert studio.published[UNIT]["published"]
+    assert studio.published[TRAINING]["published"]
 
 
 def test_course_writes_word_cloud_metadata_through_studio(tmp_path):
@@ -983,4 +954,4 @@ def test_course_writes_word_cloud_metadata_through_studio(tmp_path):
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
     assert result["status"] == "complete"
     assert course.get_block(course.created[0])["metadata"]["num_inputs"] == 2
-    assert course.published[UNIT]["published"]
+    assert course.published[TRAINING]["published"]

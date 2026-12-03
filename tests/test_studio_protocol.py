@@ -6,7 +6,8 @@ from urllib.parse import unquote, urlsplit
 from scripts.course_polish import course_identity, run_course
 from scripts.studio import StudioClient
 from tests.test_workflow import (
-    COURSE, DISCUSSION, LESSON, SUMMARY, URL, UNIT, FakeMCP, FakeStudio, analysis_plan,
+    COURSE, DISCUSSION, LESSON, POST_QUIZ_DISCUSSION, PROBLEM, SECTION, SUMMARY, TRAINING,
+    URL, UNIT, FakeMCP, FakeStudio, analysis_plan,
 )
 
 
@@ -38,10 +39,25 @@ class StudioTransport:
         self.learner_requests = []
         self.learner_orders = []
         self.publish_requests = []
+        self.delete_requests = []
+        self.requests = []
+        self.fail_course_reads_after_delete = 0
 
     def request(self, method, url, **kwargs):
         parsed = urlsplit(url)
         path = unquote(parsed.path)
+        self.requests.append({
+            "method": method,
+            "path": path,
+            "params": copy.deepcopy(kwargs.get("params")),
+            "headers": copy.deepcopy(kwargs.get("headers", {})),
+            "json": copy.deepcopy(kwargs.get("json")),
+        })
+        if (method == "GET" and path == f"/course/{COURSE}"
+                and kwargs.get("params") == {"format": "concise"}
+                and self.delete_requests and self.fail_course_reads_after_delete):
+            self.fail_course_reads_after_delete -= 1
+            return Response({}, 502)
         if parsed.netloc.startswith("courses.") and path.startswith("/xblock/") and method == "GET":
             locator = path.removeprefix("/xblock/")
             self.learner_requests.append((parsed.netloc, locator))
@@ -68,6 +84,12 @@ class StudioTransport:
         if not path.startswith("/xblock/"):
             return Response({}, 404)
         rest = path[len("/xblock/"):]
+        if method == "DELETE":
+            self.delete_requests.append(rest)
+            referer = kwargs.get("headers", {}).get("Referer", "")
+            parent = unquote(referer.rsplit("/", 1)[-1])
+            self.studio.delete_discussion(parent, rest)
+            return Response({"id": rest})
         if rest.endswith("/handler/studio_submit"):
             locator = rest.removesuffix("/handler/studio_submit")
             body = json.loads(kwargs["data"].decode("utf-8"))
@@ -84,7 +106,10 @@ class StudioTransport:
             return Response({"id": rest})
         if method == "POST" and kwargs.get("headers", {}).get("X-HTTP-Method-Override") == "PATCH":
             self.publish_requests.append(rest)
-            self.studio.publish_vertical(rest)
+            if "+type@sequential+" in rest:
+                self.studio.publish_sequential(rest)
+            else:
+                self.studio.publish_vertical(rest)
             return Response({"id": rest})
         if method == "GET":
             block = self.studio.get_block(rest)
@@ -108,7 +133,20 @@ def test_course_entry_verifies_actual_studio_poll_read_shape(tmp_path):
     assert result["status"] == "complete"
     assert len(course.created) == 1
     assert course.blocks[course.created[0]]["metadata"]["max_selections"] == 2
-    assert course.published[UNIT]["published"] is True
+    assert course.published[SECTION]["published"] is True
+    assert course.published[TRAINING]["published"] is True
+    assert transport.delete_requests == [POST_QUIZ_DISCUSSION]
+    delete = next(request for request in transport.requests if request["method"] == "DELETE")
+    assert delete["path"] == f"/xblock/{POST_QUIZ_DISCUSSION}"
+    assert delete["headers"]["X-CSRFToken"] == "csrf"
+    assert delete["headers"]["Referer"] == f"{course_identity(URL)['studio_base']}/container/{TRAINING}"
+    publication_requests = [request for request in transport.requests
+                            if request["headers"].get("X-HTTP-Method-Override") == "PATCH"]
+    assert [(request["method"], request["path"], request["json"]) for request in publication_requests] == [
+        ("POST", f"/xblock/{SECTION}", {"publish": "make_public"}),
+        ("POST", f"/xblock/{TRAINING}", {"publish": "make_public"}),
+    ]
+    assert all(request["headers"]["X-CSRFToken"] == "csrf" for request in publication_requests)
 
 
 def test_studio_client_reads_rendered_vertical_through_lms_session():
@@ -136,14 +174,39 @@ def test_run_course_uses_rendered_order_when_published_outline_omits_vertical_ch
     first_publish_requests = list(transport.publish_requests)
     second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    first_unit = next(item for item in first["publications"] if item.get("vertical") == UNIT)
-    second_unit = next(item for item in second["publications"] if item.get("vertical") == UNIT)
+    first_unit = next(item for item in first["publications"] if item.get("section") == SECTION)
+    second_unit = next(item for item in second["publications"] if item.get("section") == SECTION)
     assert first_unit["status"] == second_unit["status"] == "complete"
     assert second_unit["attempts"] == 0
-    assert first_publish_requests == [UNIT]
+    assert first_publish_requests == [SECTION, TRAINING]
     assert transport.publish_requests == first_publish_requests
-    assert any(locator == UNIT for _host, locator in transport.learner_requests)
-    assert transport.learner_orders[-1] == (UNIT, [LESSON, DISCUSSION, course.created[0], SUMMARY])
+    assert any(locator == TRAINING for _host, locator in transport.learner_requests)
+    assert transport.learner_orders[-1] == (TRAINING, [PROBLEM, course.created[0]])
+
+
+def test_delete_write_requires_readback_and_recovery_does_not_repeat_delete(tmp_path):
+    course = FakeStudio()
+    transport = StudioTransport(course)
+    transport.fail_course_reads_after_delete = 3
+    studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
+                          session_factory=lambda: transport)
+
+    first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert first["status"] == "partial"
+    assert first["components"][0]["status"] == "unconfirmed"
+    assert first["publications"] == []
+    assert course.deleted == [POST_QUIZ_DISCUSSION]
+    assert transport.delete_requests == [POST_QUIZ_DISCUSSION]
+    assert course.created == []
+    assert transport.publish_requests == []
+
+    recovered = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert recovered["status"] == "complete"
+    assert len(course.created) == 1
+    assert transport.delete_requests == [POST_QUIZ_DISCUSSION]
+    assert transport.publish_requests == [SECTION, TRAINING]
 
 
 def test_course_entry_reports_permission_failure_without_exposing_credentials(tmp_path):
@@ -194,4 +257,5 @@ def test_transient_studio_read_failure_recovers_without_repeating_writes(tmp_pat
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
     assert result["status"] == "complete"
     assert len(course.created) == 1
-    assert course.published[UNIT]["published"] is True
+    assert course.published[TRAINING]["published"] is True
+    assert course.published[SECTION]["published"] is True

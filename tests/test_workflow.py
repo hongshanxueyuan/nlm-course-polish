@@ -24,6 +24,7 @@ TRAINING = loc("vertical", "training")
 LESSON = loc("html", "lesson")
 SUMMARY = loc("html", "summary")
 DISCUSSION = loc("discussion", "discussion")
+POST_QUIZ_DISCUSSION = loc("discussion", "post_quiz_discussion")
 PROBLEM = loc("problem", "problem")
 QUESTION_XML = """<problem><multiplechoiceresponse><label>What should be checked first?</label><choicegroup type="MultipleChoice"><choice correct="true">The customer need</choice><choice correct="false">A guess</choice></choicegroup><solution><p>Start with evidence.</p></solution></multiplechoiceresponse></problem>"""
 
@@ -40,15 +41,17 @@ class FakeStudio:
     def __init__(self):
         self.tree = node(ROOT, "Course", [node(CHAPTER, "Chapter", [node(SECTION, "Lesson", [
             node(UNIT, "赋能内容", [node(LESSON, "讲解"), node(SUMMARY, "本节要点"), node(DISCUSSION, "已有讨论")]),
-            node(TRAINING, "在线训战", [node(PROBLEM, "原题")]),
+            node(TRAINING, "在线训战", [node(PROBLEM, "原题"), node(POST_QUIZ_DISCUSSION, "题后固定讨论")]),
         ])])])
         self.blocks = {
             PROBLEM: {"id": PROBLEM, "data": QUESTION_XML, "metadata": {"markdown": "current question"}},
             DISCUSSION: {"id": DISCUSSION, "metadata": {"display_name": "已有讨论"}},
+            POST_QUIZ_DISCUSSION: {"id": POST_QUIZ_DISCUSSION, "metadata": {"display_name": "题后固定讨论"}},
         }
         self.published = {}
         self.rendered_children = {}
         self.created = []
+        self.deleted = []
 
         def snapshot_units(item):
             if item["category"] == "vertical":
@@ -67,8 +70,9 @@ class FakeStudio:
         tree = copy.deepcopy(self.tree)
 
         def add_state(n):
-            if n["category"] == "vertical":
+            if n["category"] in {"vertical", "sequential"}:
                 n.update(self.published.get(n["id"], {"published": False, "has_changes": True}))
+            if n["category"] == "vertical":
                 n.pop("child_info", None)
                 n["has_children"] = True
                 return
@@ -103,9 +107,34 @@ class FakeStudio:
         self.created.append(locator)
         return locator
 
+    def delete_discussion(self, parent, locator):
+        unit = self.find(parent)
+        discussion = self.find(locator)
+        assert unit is not None and discussion is not None
+        assert discussion["category"] == "discussion"
+        assert any(child["id"] == locator for child in unit["child_info"]["children"])
+        unit["child_info"]["children"] = [child for child in unit["child_info"]["children"]
+                                            if child["id"] != locator]
+        self.blocks.pop(locator, None)
+        self.deleted.append(locator)
+
     def configure_poll(self, parent, locator, fields):
         self.blocks[locator]["metadata"] = copy.deepcopy(fields)
         self.find(locator)["display_name"] = fields["display_name"]
+
+    def configure_survey(self, parent, locator, fields):
+        self.configure_poll(parent, locator, fields)
+
+    def configure_discussion(self, parent, locator, fields):
+        metadata = copy.deepcopy(fields["values"])
+        self.blocks[locator]["metadata"] = metadata
+        self.find(locator)["display_name"] = metadata["display_name"]
+
+    def configure_word_cloud(self, parent, locator, fields):
+        self.configure_poll(parent, locator, fields)
+
+    def configure_debate(self, parent, locator, fields):
+        self.configure_poll(parent, locator, fields)
 
     def reorder_children(self, parent, children):
         current = self.find(parent)["child_info"]["children"]
@@ -117,6 +146,9 @@ class FakeStudio:
         self.published[locator] = {"published": True, "has_changes": False}
         unit = self.find(locator)
         self.rendered_children[locator] = [child["id"] for child in unit.get("child_info", {}).get("children", [])]
+
+    def publish_sequential(self, locator):
+        self.published[locator] = {"published": True, "has_changes": False}
 
 
 class FakeMCP:
@@ -139,7 +171,7 @@ def analysis_plan(analysis):
         "course_analysis": {"facts": ["Use evidence to understand customer needs"], "inferences": [],
                             "sections": [{"section": SECTION, "goal": "Understand customer needs",
                                           "importance": "重点", "basis": "The lesson explains evidence-led analysis."}]},
-        "interactions": [{"id": "lesson-poll", "section": SECTION, "vertical": UNIT, "type": "voting",
+        "interactions": [{"id": "lesson-poll", "section": SECTION, "vertical": TRAINING, "type": "voting",
                           "title": "现场判断", "question": "工作中如何验证客户需求？真实案例请脱敏。",
                           "answers": ["询问客户", "核对证据", "直接猜测"], "min_selections": 1, "max_selections": 2,
                           "basis": "The lesson explains evidence-led analysis."}],
@@ -163,7 +195,7 @@ def test_question_content_read_failure_does_not_block_course_analysis(tmp_path):
     assert "exam" not in json.loads(next(tmp_path.rglob("plan.json")).read_text(encoding="utf-8"))
     analysis_input = json.loads(next(tmp_path.rglob("analysis-input.json")).read_text(encoding="utf-8"))
     assert "questions" not in analysis_input
-    assert analysis_input["training"][0]["children"] == [PROBLEM]
+    assert analysis_input["training"][0]["children"] == [PROBLEM, POST_QUIZ_DISCUSSION]
     assert not list(tmp_path.rglob("source-questions.json"))
 
 
@@ -177,8 +209,10 @@ def test_full_course_creates_verifies_orders_and_publishes_one_poll(tmp_path):
     poll = studio.created[0]
     assert studio.get_block(poll)["metadata"]["question"] == "工作中如何验证客户需求？真实案例请脱敏。"
     assert studio.get_block(poll)["metadata"]["max_selections"] == 2
-    assert [n["id"] for n in studio.find(UNIT)["child_info"]["children"]] == [LESSON, DISCUSSION, poll, SUMMARY]
-    assert studio.published[UNIT] == {"published": True, "has_changes": False}
+    assert [n["id"] for n in studio.find(UNIT)["child_info"]["children"]] == [LESSON, SUMMARY, DISCUSSION]
+    assert [n["id"] for n in studio.find(TRAINING)["child_info"]["children"]] == [PROBLEM, poll]
+    assert studio.published[TRAINING] == {"published": True, "has_changes": False}
+    assert studio.published[SECTION] == {"published": True, "has_changes": False}
     assert studio.find(TRAINING)["child_info"]["children"][0]["id"] == PROBLEM
     assert studio.blocks[PROBLEM]["data"] == QUESTION_XML
     assert "exam" not in result
@@ -198,8 +232,8 @@ def test_analysis_uses_live_mcp_and_current_studio_without_offline_structure(tmp
     assert result["status"] == "analysis_required"
     analysis = json.loads(next(tmp_path.rglob("analysis-input.json")).read_text(encoding="utf-8"))
     assert "questions" not in analysis
-    assert analysis["training"][0]["children"] == [PROBLEM]
-    assert any(item["id"] == DISCUSSION and item["saved"]["metadata"]["display_name"] == "已有讨论"
+    assert analysis["training"][0]["children"] == [PROBLEM, POST_QUIZ_DISCUSSION]
+    assert any(item["id"] == POST_QUIZ_DISCUSSION and item["saved"]["metadata"]["display_name"] == "题后固定讨论"
                for item in analysis["inventory"])
 
 
@@ -216,7 +250,7 @@ def test_timeout_after_configuration_is_verified_and_rerun_does_not_duplicate(tm
     assert first["status"] == second["status"] == "complete"
     assert len(studio.created) == 1
     assert first["components"][0]["locator"] == second["components"][0]["locator"]
-    assert studio.published[UNIT]["has_changes"] is False
+    assert studio.published[TRAINING]["has_changes"] is False
 
 
 def test_unconfirmed_create_timeout_is_not_repeated_on_rerun(tmp_path):
@@ -302,7 +336,9 @@ def test_inaccessible_question_container_does_not_block_course_analysis(tmp_path
     unknown = loc("library_content", "opaque")
     studio.find(TRAINING)["child_info"]["children"] = [node(unknown, "题库")]
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result["status"] == "complete"
+    assert result["status"] == "partial"
+    assert result["components"][0]["status"] == "skipped"
+    assert "无法确认" in result["components"][0]["reason"]
     assert studio.find(TRAINING)["child_info"]["children"][0]["id"] == unknown
     assert result["training_units"]["preserved"] == [TRAINING]
 
@@ -321,13 +357,18 @@ def test_incomplete_course_analysis_cannot_trigger_writes(tmp_path):
 
 
 @pytest.mark.parametrize("extra_summaries", [0, 2])
-def test_missing_or_ambiguous_summary_does_not_block_poll_or_publication(tmp_path, extra_summaries):
+def test_missing_or_ambiguous_summary_does_not_change_teaching_unit(tmp_path, extra_summaries):
     studio = FakeStudio()
     children = studio.find(UNIT)["child_info"]["children"]
     children[:] = [child for child in children if child["id"] != SUMMARY]
     children.extend(node(loc("html", f"summary{i}"), "本节要点") for i in range(extra_summaries))
+    expected_children = copy.deepcopy(children)
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result["status"] == "partial"
-    assert result["components"][0]["summary"] == "skipped"
+    assert result["status"] == "complete"
+    assert [child["id"] for child in studio.find(UNIT)["child_info"]["children"]] == [
+        child["id"] for child in expected_children
+    ]
     assert len(studio.created) == 1
-    assert studio.published[UNIT]["published"] is True
+    assert studio.find(UNIT)["child_info"]["children"] == expected_children
+    assert UNIT not in studio.published
+    assert studio.published[TRAINING]["published"] is True

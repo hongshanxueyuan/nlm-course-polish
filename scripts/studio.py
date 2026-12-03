@@ -269,6 +269,11 @@ class StudioClient:
         self._locator(locator, category)
         return locator
 
+    def delete_discussion(self, parent: str, locator: str) -> None:
+        self._locator(parent, "vertical")
+        path = self._locator(locator, "discussion")
+        self._request("DELETE", "/xblock/" + path, parent=parent)
+
     def _submit_json_handler(self, parent: str, locator: str, category: str,
                              handler: str, fields: dict[str, Any]) -> None:
         self._locator(parent, "vertical")
