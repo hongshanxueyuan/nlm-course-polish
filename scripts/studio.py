@@ -210,10 +210,6 @@ class StudioClient:
             raise WorkflowError("studio_error", "学员版单元返回的数据格式无效。")
         return body
 
-    def get_grading_settings(self, course_id: str) -> Any:
-        self._course(course_id)
-        return self._request("GET", "/settings/grading/" + course_id)
-
     def _course(self, course_id: str) -> None:
         if course_id != self.identity["course_id"]:
             raise WorkflowError("invalid_course", "Studio 客户端只能读取目标课程。")
@@ -272,39 +268,6 @@ class StudioClient:
         locator = result.get("locator") if isinstance(result, dict) else None
         self._locator(locator, category)
         return locator
-
-    def create_exam_block(self, parent: str, category: str, display_name: str) -> str:
-        parents = {"sequential": "chapter", "vertical": "sequential", "problem": "vertical"}
-        if category not in parents:
-            raise WorkflowError("invalid_plan", "考试组件类型不受支持。")
-        self._locator(parent, parents[category])
-        body = {"parent_locator": parent, "category": category, "display_name": display_name}
-        if category == "problem":
-            body["boilerplate"] = "multiplechoice.yaml"
-        result = self._request("POST", "/xblock/", parent=parent, json=body)
-        locator = result.get("locator") if isinstance(result, dict) else None
-        self._locator(locator, category)
-        return locator
-
-    def get_grader_type(self, locator: str) -> str | None:
-        path = self._locator(locator, "sequential")
-        result = self._request("GET", "/xblock/" + path, params={"fields": "graderType"})
-        return result.get("graderType") if isinstance(result, dict) else None
-
-    def set_grader_type(self, locator: str, grader: str) -> None:
-        path = self._locator(locator, "sequential")
-        self._request("POST", "/xblock/" + path, parent=locator, json={"graderType": grader})
-
-    def save_exam_problem(self, parent: str, locator: str, xml: str, markdown: str) -> None:
-        self._locator(parent, "vertical")
-        path = self._locator(locator, "problem")
-        self._request("POST", "/xblock/" + path, parent=parent,
-                      headers={"X-HTTP-Method-Override": "PUT"},
-                      json={"data": xml, "metadata": {"markdown": markdown}})
-
-    def delete_vertical(self, locator: str) -> None:
-        path = self._locator(locator, "vertical")
-        self._request("DELETE", "/xblock/" + path, parent=locator)
 
     def _submit_json_handler(self, parent: str, locator: str, category: str,
                              handler: str, fields: dict[str, Any]) -> None:

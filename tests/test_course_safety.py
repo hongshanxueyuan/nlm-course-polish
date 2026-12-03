@@ -5,9 +5,8 @@ from pathlib import Path
 import pytest
 
 from scripts import nlm_course_polish
-from scripts.course_polish import WorkflowError, _course_dir, _index_tree, course_identity, run_course
-from scripts.exam import _digest
-from tests.test_workflow import COURSE, SECTION, TRAINING, FakeMCP, FakeStudio, PROBLEM, UNIT, URL, analysis_plan
+from scripts.course_polish import run_course
+from tests.test_workflow import COURSE, TRAINING, FakeMCP, FakeStudio, UNIT, URL, analysis_plan
 
 
 def locate(monkeypatch, capsys, root, url):
@@ -77,21 +76,6 @@ def test_duplicate_runtime_text_cannot_stand_in_for_missing_lecture(tmp_path):
     assert not studio.published
 
 
-def test_single_question_read_error_enters_question_decision_branch(tmp_path):
-    class UnreadableQuestion(FakeStudio):
-        def get_block(self, locator):
-            if locator == PROBLEM:
-                raise WorkflowError('studio_error', 'Studio 返回 HTTP 404。')
-            return super().get_block(locator)
-    studio = UnreadableQuestion()
-    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-    assert result['status'] == 'needs_question_decision'
-    assert result['incomplete'] == [PROBLEM]
-    assert result['incomplete_reasons'][PROBLEM]['error'] == 'studio_error'
-    assert '404' in result['incomplete_reasons'][PROBLEM]['reason']
-    assert not studio.created
-
-
 def test_existing_unit_is_sorted_and_published_without_new_interaction(tmp_path):
     from tests.test_workflow import LESSON, SUMMARY, DISCUSSION
     studio = FakeStudio()
@@ -112,28 +96,6 @@ def test_course_workspace_is_distinct_for_case_sensitive_course_keys(monkeypatch
     assert Path(upper['work_dir']).resolve() != Path(lower['work_dir']).resolve()
 
 
-def test_previous_interaction_plan_resumes_after_question_settings_are_added(monkeypatch, tmp_path):
-    import scripts.course_polish as workflow
-    original = workflow._question_records
-    def legacy_records(block, locator, parent):
-        questions = original(block, locator, parent)
-        for question in questions:
-            question.pop('source_settings', None)
-        return questions
-    studio = FakeStudio()
-    saved = None
-    def first_plan(analysis):
-        nonlocal saved
-        saved = analysis_plan(analysis)
-        return saved
-    with monkeypatch.context() as patch:
-        patch.setattr(workflow, '_question_records', legacy_records)
-        first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=first_plan, work_root=tmp_path)
-    second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=lambda analysis: saved, work_root=tmp_path)
-    assert first['components'][0]['status'] == second['components'][0]['status'] == 'complete'
-    assert len(studio.created) == 1
-
-
 @pytest.mark.parametrize('invalid_child_info', [None, {}, {'children': None}, {'children': 'invalid'}, {'children': [None]}])
 def test_concise_outline_rejects_explicit_malformed_children(tmp_path, invalid_child_info):
     class IncompleteOutline(FakeStudio):
@@ -151,10 +113,6 @@ def test_concise_outline_rejects_explicit_malformed_children(tmp_path, invalid_c
 
 
 class UnknownTrainingChildrenStudio(FakeStudio):
-    def __init__(self):
-        super().__init__()
-        self.delete_calls = []
-
     def get_course_structure(self, course_id):
         tree = super().get_course_structure(course_id)
 
@@ -169,11 +127,8 @@ class UnknownTrainingChildrenStudio(FakeStudio):
         hide_training_children(tree)
         return tree
 
-    def delete_vertical(self, locator):
-        self.delete_calls.append(locator)
 
-
-def test_missing_training_child_list_requires_decision_and_continue_preserves_unit(tmp_path):
+def test_unknown_training_children_do_not_block_analysis_or_remove_unit(tmp_path):
     studio = UnknownTrainingChildrenStudio()
     analyzed = []
 
@@ -181,81 +136,9 @@ def test_missing_training_child_list_requires_decision_and_continue_preserves_un
         analyzed.append(source)
         return analysis_plan(source)
 
-    pending = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analyze, work_root=tmp_path)
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analyze, work_root=tmp_path)
 
-    assert pending['status'] == 'needs_question_decision'
-    assert pending['incomplete'] == [TRAINING]
-    assert pending['incomplete_reasons'][TRAINING]['error'] == 'original_unit_structure_incomplete'
-    assert not analyzed and not studio.created and not studio.published and not studio.delete_calls
+    assert result['status'] == 'complete'
+    assert len(analyzed) == 1
+    assert result['training_units']['preserved'] == [TRAINING]
     assert studio.find(TRAINING) is not None
-
-    continued = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analyze,
-                           decide=lambda context: 'continue', work_root=tmp_path)
-
-    assert continued['exam']['skipped'] is True
-    assert studio.find(TRAINING) is not None
-    assert not studio.delete_calls
-
-
-def test_delete_refuses_unknown_live_training_children_even_when_snapshot_is_empty(tmp_path):
-    from scripts.exam import _delete_units
-
-    studio = UnknownTrainingChildrenStudio()
-    snapshot = {
-        'studio': {
-            TRAINING: {'id': TRAINING, 'parent': SECTION, 'category': 'vertical',
-                       'name': '在线训战', 'children': []},
-        },
-        'training': [{'id': TRAINING, 'parent': SECTION, 'children': []}],
-        'questions': [],
-    }
-
-    deleted = _delete_units(course_identity(URL), studio, tmp_path, {}, snapshot)
-
-    assert deleted == [{'vertical': TRAINING, 'status': 'unconfirmed', 'reason': '原单元的子组件列表未返回'}]
-    assert not studio.delete_calls
-    assert studio.find(TRAINING) is not None
-
-
-def test_deleted_legacy_snapshot_with_unknown_children_requires_question_decision(tmp_path):
-    identity = course_identity(URL)
-    studio = UnknownTrainingChildrenStudio()
-    original_index = _index_tree(studio.get_course_structure(COURSE), COURSE)
-    for node in original_index.values():
-        node.pop('children_known', None)
-    original_training = original_index[TRAINING]
-    snapshot = {
-        'version': 1,
-        'identity': identity,
-        'studio': original_index,
-        'runtime': FakeMCP().get_runtime_course_content('uat', COURSE),
-        'questions': [],
-        'training': [{'id': TRAINING, 'parent': original_training['parent'],
-                      'children': original_training['children']}],
-        'incomplete': [],
-        'source_fingerprint': 'legacy-empty-question-snapshot',
-        'grading': None,
-        'selected': [],
-        'excluded': [],
-    }
-    actions = {
-        'snapshot_digest': _digest(snapshot),
-        'nodes': {},
-        'deletions': {TRAINING: {'status': 'deleted', 'parent': original_training['parent'],
-                                 'children': original_training['children']}},
-    }
-    section = studio.find(SECTION)
-    section['child_info']['children'] = [child for child in section['child_info']['children']
-                                        if child['id'] != TRAINING]
-    work_dir = _course_dir(tmp_path, identity)
-    work_dir.mkdir(parents=True)
-    (work_dir / 'migration-snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
-    (work_dir / 'exam-actions.json').write_text(json.dumps(actions), encoding='utf-8')
-
-    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
-
-    assert result['status'] == 'needs_question_decision'
-    assert result['no_questions'] is False
-    assert result['incomplete'] == [TRAINING]
-    assert result['incomplete_reasons'][TRAINING]['error'] == 'original_unit_structure_incomplete'
-    assert not studio.created and not studio.published and not studio.delete_calls

@@ -41,7 +41,6 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("course_url")
     parser.add_argument("--work-root", type=Path, default=Path.cwd())
     parser.add_argument("--plan", type=Path, help="由宿主 AI 根据 analysis-input.json 生成的方案")
-    parser.add_argument("--decision", choices=("continue", "wait"), help="仅在原题读取异常并获用户选择后传入")
     return parser.parse_args()
 
 
@@ -69,8 +68,7 @@ def main() -> int:
             else:
                 analyze = None
             result = run_course(args.course_url, mcp=FileMCP(directory), studio=studio, analyze=analyze,
-                                work_root=args.work_root,
-                                decide=(lambda context: args.decision) if args.decision else None)
+                                work_root=args.work_root)
     except WorkflowError as exc:
         result = {"status": "failed", "error": exc.code, "message": exc.message}
     print(json.dumps(result, ensure_ascii=False, indent=2))

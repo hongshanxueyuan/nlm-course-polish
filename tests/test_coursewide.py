@@ -113,7 +113,7 @@ class UnknownLiveChildrenStudio(FakeStudio):
 
 def run_with_unknown_live_children(tmp_path, studio):
     return run_course(URL, mcp=FakeMCP(), studio=studio, analyze=publish_without_interactions,
-                      decide=lambda _: "continue", work_root=tmp_path)
+                      work_root=tmp_path)
 
 
 def test_course_saves_survey_prompt_questions_and_scale(tmp_path):
@@ -131,7 +131,7 @@ def test_course_saves_survey_prompt_questions_and_scale(tmp_path):
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     saved = studio.blocks[studio.created[0]]["metadata"]
     assert "请评估以下做法，真实案例请脱敏。" in saved["display_name"]
     assert [row["label"] for row in saved["questions"]] == ["核对客户原话", "比较现场证据"]
@@ -201,7 +201,7 @@ def test_course_reads_survey_fields_from_actual_studio_response_shape(tmp_path):
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     assert course.published[UNIT]["published"]
     assert "衡量客户需求，请脱敏。" in course.get_block(course.created[0])["metadata"]["display_name"]
 
@@ -219,7 +219,7 @@ def test_course_saves_the_complete_discussion_question(tmp_path):
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     saved = studio.blocks[studio.created[0]]["metadata"]
     assert "分享如何判断客户需求，并对真实案例脱敏。" in saved["display_name"]
     assert studio.published[UNIT]["published"]
@@ -250,7 +250,7 @@ def test_course_writes_and_reads_discussion_through_studio_handler(tmp_path):
         return result
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     assert "讨论客户需求并脱敏。" in course.get_block(course.created[0])["metadata"]["display_name"]
     assert course.published[UNIT]["published"]
 
@@ -270,7 +270,7 @@ def test_course_saves_both_debate_views_and_boundaries(tmp_path):
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     saved = studio.blocks[studio.created[0]]["metadata"]
     assert "时间有限时先访谈还是先核对证据？" in saved["debate_title"]
     assert "讨论时请对真实案例脱敏。" in saved["debate_title"]
@@ -315,7 +315,7 @@ def test_course_reads_debate_fields_from_studio_editor(tmp_path):
         return result
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     saved = course.get_block(course.created[0])["metadata"]
     assert "分享真实案例请脱敏。" in saved["debate_title"]
     assert saved["positive_description"] == "了解背景。"
@@ -334,8 +334,8 @@ def test_same_saved_plan_can_resume_after_its_own_interaction_and_sorting(tmp_pa
     first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=first_analysis, work_root=tmp_path)
     second = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
 
-    assert first["status"] == "partial"
-    assert second["status"] == "partial"
+    assert first["status"] == "complete"
+    assert second["status"] == "complete"
     assert len(studio.created) == 1
     assert studio.published[UNIT]["published"]
 
@@ -344,7 +344,7 @@ def test_cli_can_resume_directly_from_the_saved_plan(tmp_path, monkeypatch, caps
     studio = CoursewideStudio()
     first = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
     plan_path = str(next(tmp_path.rglob("plan.json")))
-    assert first["status"] == "partial"
+    assert first["status"] == "complete"
     monkeypatch.setattr(nlm_course_polish, "StudioClient", lambda _: studio)
     monkeypatch.setattr(nlm_course_polish, "FileMCP", lambda _: FakeMCP())
     monkeypatch.setattr(sys, "argv", ["nlm_course_polish", "run", URL, "--work-root", str(tmp_path), "--plan", plan_path])
@@ -352,7 +352,7 @@ def test_cli_can_resume_directly_from_the_saved_plan(tmp_path, monkeypatch, caps
     exit_code = nlm_course_polish.main()
     result = json.loads(capsys.readouterr().out)
 
-    assert exit_code == 0 and result["status"] == "partial"
+    assert exit_code == 0 and result["status"] == "complete"
     assert len(studio.created) == 1
 
 
@@ -386,7 +386,7 @@ def test_reanalysis_cannot_replace_an_existing_action_id_and_duplicate_it(tmp_pa
 
     rerun = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=renamed_plan, work_root=tmp_path)
 
-    assert first["status"] == "partial"
+    assert first["status"] == "complete"
     assert rerun["status"] == "failed" and rerun["error"] == "invalid_plan"
     assert len(studio.created) == 1
 
@@ -413,7 +413,7 @@ def test_missing_saved_plan_with_existing_action_records_prevents_duplicate_crea
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
 
-    assert first["status"] == "partial"
+    assert first["status"] == "complete"
     assert result["status"] == "failed" and result["error"] == "invalid_checkpoint"
     assert len(studio.created) == 1
 
@@ -462,7 +462,7 @@ def test_saved_plan_can_recover_a_timed_out_creation_after_matching_readback(tmp
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     assert result["components"][0]["locator"] == locator
     assert len(studio.created) == 1
 
@@ -495,7 +495,7 @@ def test_saved_plan_keeps_unconfirmed_creation_and_resumes_other_units_without_d
         "min_selections": 1, "max_selections": 2,
     }
     recovered = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
-    assert recovered["status"] == "partial"
+    assert recovered["status"] == "complete"
     assert len(studio.created) == 2
     assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
 
@@ -530,7 +530,7 @@ def test_unconfirmed_creation_survives_other_interactions_in_the_same_unit(tmp_p
         "min_selections": 1, "max_selections": 2,
     }
     recovered = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
-    assert recovered["status"] == "partial"
+    assert recovered["status"] == "complete"
     assert len(studio.created) == 2
 
 
@@ -544,7 +544,7 @@ def test_failed_component_retries_after_other_units_and_both_are_published(tmp_p
     studio = RetryAfterOtherUnit()
     result = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     assert len(studio.created) == 2
     assert all(studio.blocks[locator]["metadata"]["question"] for locator in studio.created)
     assert studio.published[UNIT]["published"] and studio.published[UNIT_2]["published"]
@@ -618,7 +618,7 @@ def test_complete_publication_is_a_noop_on_recovery_run(tmp_path):
     first_calls = list(studio.publish_calls)
     second = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=two_units_plan, work_root=tmp_path)
 
-    assert first["status"] == "partial"
+    assert first["status"] == "complete"
     assert first_calls == [UNIT, UNIT_2]
     assert studio.publish_calls == first_calls
     assert all(entry["attempts"] == 0 for entry in second["publications"])
@@ -950,7 +950,7 @@ def test_course_saves_word_cloud_instructions_and_input_count(tmp_path):
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
 
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     saved = studio.blocks[studio.created[0]]["metadata"]
     assert saved["instructions"] == "写出三个脱敏的需求关键词。"
     assert saved["num_inputs"] == 3
@@ -981,6 +981,6 @@ def test_course_writes_word_cloud_metadata_through_studio(tmp_path):
         return result
 
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=plan, work_root=tmp_path)
-    assert result["status"] == "partial"
+    assert result["status"] == "complete"
     assert course.get_block(course.created[0])["metadata"]["num_inputs"] == 2
     assert course.published[UNIT]["published"]
