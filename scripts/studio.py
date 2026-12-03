@@ -197,19 +197,6 @@ class StudioClient:
         self._course(course_id)
         return self._request("GET", "/course/" + course_id)
 
-    def get_learner_block(self, locator: str) -> str:
-        path = self._locator(locator, "vertical")
-        response = self._send(
-            "GET",
-            self.identity["lms_base"] + "/xblock/" + path,
-            headers={"Accept": "text/html,application/xhtml+xml"},
-        )
-        self._check(response, "读取学员版单元")
-        body = getattr(response, "text", None)
-        if not isinstance(body, str):
-            raise WorkflowError("studio_error", "学员版单元返回的数据格式无效。")
-        return body
-
     def _course(self, course_id: str) -> None:
         if course_id != self.identity["course_id"]:
             raise WorkflowError("invalid_course", "Studio 客户端只能读取目标课程。")

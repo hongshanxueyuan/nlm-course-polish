@@ -183,7 +183,7 @@ def test_run_course_appends_two_interactions_in_plan_order(tmp_path):
     assert [item["order"] for item in result["components"]] == [1, 2]
     assert [item["type"] for item in result["components"]] == ["voting", "word_cloud"]
     assert children[-2:] == studio.created
-    assert studio.rendered_children[TRAINING] == children
+    assert studio.published[TRAINING] == {"published": True, "has_changes": False}
 
 
 def test_replacement_with_a_new_discussion_is_idempotent_after_rerun(tmp_path):

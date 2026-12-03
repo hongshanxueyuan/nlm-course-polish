@@ -482,95 +482,6 @@ def _visible_text(value: str) -> str:
     return " ".join(" ".join(parser.parts).split())
 
 
-class _RenderedVertical(HTMLParser):
-    VOID_ELEMENTS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
-                     "param", "source", "track", "wbr"}
-
-    def __init__(self, locator: str, course_id: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.locator = locator
-        self.course_parts = COURSE_RE.fullmatch(course_id).groups()
-        self.root_count = 0
-        self.root_closed = 0
-        self.vert_mod_count = 0
-        self.vert_mod_closed = 0
-        self.children: list[str] = []
-        self.child_positions: set[int] = set()
-        self.incomplete = False
-        self.stack: list[tuple[str, bool, str | None]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        fields = dict(attrs)
-        classes = set((fields.get("class") or "").split())
-        parent_role = self.stack[-1][2] if self.stack else None
-        is_root = (fields.get("data-usage-id") == self.locator
-                   and (fields.get("data-block-type") == "vertical"
-                        or "xblock-student_view-vertical" in classes))
-        if is_root:
-            self.root_count += 1
-        role = None
-        if parent_role == "root" and tag.lower() == "div" and "vert-mod" in classes:
-            self.vert_mod_count += 1
-            if self.vert_mod_count != 1:
-                self.incomplete = True
-            role = "vert_mod"
-        elif (parent_role == "vert_mod" and tag.lower() == "div"
-              and ("vert" in classes or any(name.startswith("vert-") for name in classes))):
-            numbered = [name for name in classes if re.fullmatch(r"vert-\d+", name)]
-            if "vert" not in classes or len(numbered) != 1:
-                self.incomplete = True
-            else:
-                position = int(numbered[0].removeprefix("vert-"))
-                child = fields.get("data-id")
-                match = BLOCK_RE.fullmatch(child or "")
-                if (not match or match.groups()[:3] != self.course_parts or child in self.children
-                        or position in self.child_positions):
-                    self.incomplete = True
-                else:
-                    self.children.append(child)
-                    self.child_positions.add(position)
-        if is_root:
-            role = "root"
-        if tag.lower() not in self.VOID_ELEMENTS:
-            self.stack.append((tag.lower(), is_root, role))
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
-        if tag.lower() not in self.VOID_ELEMENTS:
-            self.handle_endtag(tag)
-
-    def handle_endtag(self, tag: str) -> None:
-        tag = tag.lower()
-        for index in range(len(self.stack) - 1, -1, -1):
-            if self.stack[index][0] == tag:
-                closing = self.stack[index:]
-                self.root_closed += sum(1 for _, _, role in closing if role == "root")
-                self.vert_mod_closed += sum(1 for _, _, role in closing if role == "vert_mod")
-                del self.stack[index:]
-                return
-
-
-def _rendered_children(studio: Any, identity: CourseIdentity, locator: str) -> tuple[list[str] | None, dict[str, str] | None]:
-    try:
-        markup = studio.get_learner_block(locator)
-    except WorkflowError as exc:
-        return None, {"error": exc.code, "reason": exc.message}
-    except Exception:
-        return None, {"error": "studio_error", "reason": "学员端单元内容回读失败。"}
-    if not isinstance(markup, str) or not markup.strip():
-        return None, {"reason": "学员端单元响应为空。"}
-    parser = _RenderedVertical(locator, identity["course_id"])
-    try:
-        parser.feed(markup)
-        parser.close()
-    except Exception:
-        return None, {"reason": "学员端单元 HTML 无法完整解析。"}
-    if (parser.incomplete or parser.root_count != 1 or parser.root_closed != 1
-            or parser.vert_mod_count != 1 or parser.vert_mod_closed != 1):
-        return None, {"reason": "学员端单元 HTML 结构不完整。"}
-    return parser.children, None
-
-
 def _debate_fields(item: dict[str, Any]) -> dict[str, Any]:
     return {"display_name": item["title"],
             "debate_title": f"<p>{escape(item['scenario'])}</p><p>{escape(item['boundary'])}</p>",
@@ -1263,13 +1174,10 @@ def _training_unit_report(identity: CourseIdentity, studio: Any,
 
 
 def _published_target_status(live: dict[str, dict[str, Any]], published: dict[str, dict[str, Any]],
-                             locator: str, rendered_children: list[str] | None = None) -> str:
+                             locator: str) -> str:
     saved = live.get(locator)
     if not saved:
         return "unconfirmed"
-    if (saved["category"] == "vertical" and saved["children_known"] and rendered_children is not None
-            and rendered_children != saved["children"]):
-        return "failed"
     expected_parent_id = saved["parent"]
     live_parent = live.get(expected_parent_id)
     if (not live_parent or not live_parent["children_known"]
@@ -1297,13 +1205,13 @@ def _published_target_status(live: dict[str, dict[str, Any]], published: dict[st
     flags_complete = public.get("published") is True and public.get("has_changes") is False
     if flags_failed:
         return "failed"
-    if not flags_complete:
-        return "unconfirmed"
-    if not saved["children_known"]:
+    if not flags_complete or not saved["children_known"]:
         return "unconfirmed"
     if saved["category"] == "vertical":
-        return "complete" if rendered_children is not None else "unconfirmed"
-    if saved["category"] == "sequential" and public["children_known"]:
+        if public["children_known"] and public["children"] != saved["children"]:
+            return "failed"
+        return "complete"
+    if saved["category"] == "sequential":
         return "complete" if public["children"] == saved["children"] else "failed"
     return "complete"
 
@@ -1334,28 +1242,9 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
         return _index_tree(studio.get_course_publication_structure(identity["course_id"]),
                            identity["course_id"], publication=True)
 
-    def read_states(published: dict[str, dict[str, Any]]) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-        states = {}
-        read_errors = {}
-        for locator in publishers:
-            saved = live.get(locator)
-            if saved and saved["category"] == "vertical":
-                rendered, read_error = _rendered_children(studio, identity, locator)
-                if read_error:
-                    read_errors[locator] = read_error
-            else:
-                rendered = None
-            states[locator] = _published_target_status(live, published, locator, rendered)
-        return states, read_errors
-
-    def result_with_read_errors(result: dict[str, Any], read_errors: dict[str, dict[str, str]]) -> dict[str, Any]:
-        if (len(read_errors) == 1 and result.get("status") == "unconfirmed"
-                and not result.get("error") and not result.get("errors")):
-            result.update(next(iter(read_errors.values())))
-        elif read_errors:
-            errors = result.get("errors")
-            result["errors"] = {**(errors if isinstance(errors, dict) else {}), **read_errors}
-        return result
+    def read_states(published: dict[str, dict[str, Any]]) -> dict[str, str]:
+        return {locator: _published_target_status(live, published, locator)
+                for locator in publishers}
 
     initial_read_failed = False
     try:
@@ -1369,11 +1258,8 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
         initial_read_failed = True
         published = {}
 
-    if initial_read_failed:
-        states = {locator: "unconfirmed" for locator in publishers}
-        read_errors: dict[str, dict[str, str]] = {}
-    else:
-        states, read_errors = read_states(published)
+    states = ({locator: "unconfirmed" for locator in publishers} if initial_read_failed
+              else read_states(published))
     if all(state == "complete" for state in states.values()):
         return {"status": "complete", "attempts": attempts}
 
@@ -1399,11 +1285,11 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
                    if state == "failed" or locator in incomplete_published_targets]
     if (not pending and any(not live.get(locator) or not live[locator]["children_known"]
                             for locator in publishers)):
-        return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
-                                        "reason": "Studio 当前大纲未返回可核对的组件子级"}, read_errors)
+        return {"status": "unconfirmed", "attempts": attempts,
+                "reason": "Studio 当前大纲未返回可核对的组件子级"}
     if not pending:
-        return result_with_read_errors({"status": "unconfirmed", "attempts": attempts,
-                                        "reason": "发布状态或学员端组件顺序无法确认"}, read_errors)
+        return {"status": "unconfirmed", "attempts": attempts,
+                "reason": "Studio 发布状态或组件顺序无法确认"}
 
     while pending:
         for locator in pending:
@@ -1416,12 +1302,12 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
         try:
             published = read_publication()
         except Exception as exc:
-            result = {"status": "unconfirmed", "attempts": attempts, "reason": "发布状态回读失败"}
+            result = {"status": "unconfirmed", "attempts": attempts, "reason": "发布后 Studio 状态回读失败"}
             if isinstance(exc, WorkflowError):
                 result.update({"error": exc.code, "reason": exc.message})
             return result
 
-        states, read_errors = read_states(published)
+        states = read_states(published)
         if all(state == "complete" for state in states.values()):
             return {"status": "complete", "attempts": attempts}
 
@@ -1434,26 +1320,65 @@ def _publish_and_verify(identity: CourseIdentity, studio: Any, live: dict[str, d
         if not pending:
             uncertain = any(state == "unconfirmed" for state in states.values())
             result = {"status": "unconfirmed" if uncertain else "failed", "attempts": attempts,
-                      "reason": "发布状态或组件顺序无法确认" if uncertain else "发布回读仍显示组件缺失或未发布"}
+                      "reason": "Studio 发布状态或组件顺序无法确认" if uncertain
+                      else "Studio 回读显示组件缺失、顺序错误或未发布"}
             final_errors = {locator: error for locator, error in errors.items()
                             if states.get(locator) != "complete"}
             if len(final_errors) == 1:
-                locator, error = next(iter(final_errors.items()))
+                _locator, error = next(iter(final_errors.items()))
                 if isinstance(error, WorkflowError):
                     result.update({"error": error.code, "reason": error.message})
             elif final_errors:
                 result["errors"] = {locator: {"error": error.code, "reason": error.message}
                                     if isinstance(error, WorkflowError) else {"reason": "发布请求失败"}
                                     for locator, error in final_errors.items()}
-            return result_with_read_errors(result, read_errors)
+            return result
 
-    return {"status": "unconfirmed", "attempts": attempts, "reason": "发布状态无法确认"}
+    return {"status": "unconfirmed", "attempts": attempts, "reason": "Studio 发布状态无法确认"}
+
+
+def _verify_post_publish_interactions(studio: Any, live: dict[str, dict[str, Any]],
+                                        vertical: str, items: list[dict[str, Any]],
+                                        records: dict[str, Any], path: Path) -> dict[str, Any]:
+    operation_key = _post_quiz_operation_key(vertical)
+    operation = records.get(operation_key)
+    if not isinstance(operation, dict):
+        return {"status": "unconfirmed", "reason": "Studio 题后顺序缺少操作记录"}
+    order = _verify_post_quiz_operation(live, operation, items, records, path, operation_key)
+    if order["status"] != "ready":
+        status = "failed" if order["status"] == "target_present" else "unconfirmed"
+        return {"status": status, "reason": order.get("reason", "Studio 题后顺序无法确认")}
+
+    for item in items:
+        record = records.get(item["id"])
+        locator = record.get("locator") if isinstance(record, dict) else None
+        if not isinstance(locator, str) or record.get("status") not in {"created", "configured"}:
+            continue
+        category, expected, matches_content = _interaction_spec(item)
+        node = live.get(locator)
+        if not node or node["parent"] != vertical or node["category"] != category:
+            return {"status": "failed", "reason": "Studio 回读未找到方案中的互动组件"}
+        try:
+            saved = studio.get_block(locator)
+        except WorkflowError as exc:
+            return {"status": "unconfirmed", "error": exc.code, "reason": exc.message}
+        except Exception:
+            return {"status": "unconfirmed", "reason": "Studio 互动数据回读失败"}
+        if not matches_content(saved, expected):
+            return {"status": "failed", "reason": "Studio 回读的互动内容与方案不一致"}
+    return {"status": "complete"}
 
 
 def _publish_post_quiz_sections(identity: CourseIdentity, studio: Any,
-                                changed_sections: dict[str, list[str]]) -> list[dict[str, Any]]:
+                                changed_sections: dict[str, list[str]],
+                                interactions: list[dict[str, Any]], records: dict[str, Any],
+                                path: Path) -> list[dict[str, Any]]:
     publications = []
     course_id = identity["course_id"]
+    items_by_vertical: dict[str, list[dict[str, Any]]] = {}
+    for item in interactions:
+        items_by_vertical.setdefault(item["vertical"], []).append(item)
+
     for section, verticals in changed_sections.items():
         try:
             live = _index_tree(studio.get_course_structure(course_id), course_id)
@@ -1482,21 +1407,32 @@ def _publish_post_quiz_sections(identity: CourseIdentity, studio: Any,
                 published = _index_tree(studio.get_course_publication_structure(course_id),
                                         course_id, publication=True)
                 section_status = _published_target_status(final_live, published, section)
-                if section_status != "complete" and entry["status"] != "unconfirmed":
+                if section_status == "failed" or (section_status == "unconfirmed"
+                                                   and entry["status"] == "complete"):
                     entry["status"] = section_status
                 for vertical in verticals:
-                    rendered, read_error = _rendered_children(studio, identity, vertical)
-                    vertical_status = ("unconfirmed" if read_error else
-                                       _published_target_status(final_live, published, vertical, rendered))
+                    items = items_by_vertical.get(vertical, [])
+                    saved_status = _published_target_status(final_live, published, vertical)
+                    content_status = _verify_post_publish_interactions(
+                        studio, final_live, vertical, items, records, path,
+                    )
+                    if saved_status == "failed" or content_status["status"] == "failed":
+                        vertical_status = "failed"
+                    elif saved_status != "complete" or content_status["status"] != "complete":
+                        vertical_status = "unconfirmed"
+                    else:
+                        vertical_status = "complete"
                     vertical_result = {"vertical": vertical, "status": vertical_status}
-                    if read_error:
-                        vertical_result.update(read_error)
+                    for key in ("error", "reason"):
+                        if key in content_status:
+                            vertical_result[key] = content_status[key]
                     entry["verticals"].append(vertical_result)
-                    if vertical_status != "complete" and entry["status"] != "unconfirmed":
-                        entry["status"] = ("failed" if vertical_status == "failed" else "unconfirmed")
+                    if vertical_status == "failed" or (vertical_status == "unconfirmed"
+                                                        and entry["status"] == "complete"):
+                        entry["status"] = vertical_status
             except Exception as exc:
                 entry["status"] = "unconfirmed"
-                entry["reason"] = "发布后的小节或学员端顺序回读失败"
+                entry["reason"] = "发布后 Studio 结构或互动数据回读失败"
                 if isinstance(exc, WorkflowError):
                     entry.update({"error": exc.code, "reason": exc.message})
                 entry["verticals"] = [{"vertical": vertical, "status": "unconfirmed"}
@@ -1504,7 +1440,7 @@ def _publish_post_quiz_sections(identity: CourseIdentity, studio: Any,
             publications.append(entry)
         except Exception as exc:
             entry = {"section": section, "status": "unconfirmed",
-                     "reason": "发布状态回读失败",
+                     "reason": "发布后 Studio 状态回读失败",
                      "verticals": [{"vertical": vertical, "status": "unconfirmed"}
                                    for vertical in verticals]}
             if isinstance(exc, WorkflowError):
@@ -1537,7 +1473,8 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         components, changed_sections = _process_post_quiz_sections(
             identity, studio, analysis, interactions, actions_path, actions,
         )
-        publications = _publish_post_quiz_sections(identity, studio, changed_sections)
+        publications = _publish_post_quiz_sections(identity, studio, changed_sections,
+                                                interactions, actions, actions_path)
 
         preserved, unconfirmed, unit_read_error = _training_unit_report(
             identity, studio, analysis["training"], analysis["studio"], actions,
@@ -1548,13 +1485,9 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         components_complete = all(item["status"] == "complete" or item.get("no_op") for item in components)
         status = "complete" if (not unconfirmed and not unit_read_error and components_complete
                                 and all(item["status"] == "complete" for item in publications)) else "partial"
-        learner_view = ("not_required" if not publications else
-                        "complete" if all(item.get("verticals") and
-                                          all(vertical["status"] == "complete" for vertical in item["verticals"])
-                                          for item in publications) else "unconfirmed")
         result = {"status": status, "course_id": identity["course_id"], "components": components,
                   "publications": publications, "training_units": training_units,
-                  "work_dir": str(directory), "learner_view": learner_view}
+                  "work_dir": str(directory)}
         _atomic_json(directory / "result.json", result)
         return result
     except WorkflowError as exc:

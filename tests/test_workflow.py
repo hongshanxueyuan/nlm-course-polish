@@ -4,7 +4,6 @@ import json
 import pytest
 
 from scripts.course_polish import WorkflowError, run_course
-from tests.helpers import learner_vertical_html
 
 
 COURSE = "course-v1:FIRAx+101+20261101"
@@ -49,18 +48,8 @@ class FakeStudio:
             POST_QUIZ_DISCUSSION: {"id": POST_QUIZ_DISCUSSION, "metadata": {"display_name": "题后固定讨论"}},
         }
         self.published = {}
-        self.rendered_children = {}
         self.created = []
         self.deleted = []
-
-        def snapshot_units(item):
-            if item["category"] == "vertical":
-                self.rendered_children[item["id"]] = [child["id"] for child in item.get("child_info", {}).get("children", [])]
-                return
-            for child in item.get("child_info", {}).get("children", []):
-                snapshot_units(child)
-
-        snapshot_units(self.tree)
 
     def get_course_structure(self, course_id):
         assert course_id == COURSE
@@ -96,9 +85,6 @@ class FakeStudio:
 
     def get_block(self, locator):
         return copy.deepcopy(self.blocks.get(locator, {"id": locator, "metadata": {}}))
-
-    def get_learner_block(self, locator):
-        return learner_vertical_html(locator, self.rendered_children.get(locator, []))
 
     def create_block(self, parent, category):
         locator = loc(category, f"new{len(self.created) + 1}")
@@ -144,8 +130,6 @@ class FakeStudio:
 
     def publish_vertical(self, locator):
         self.published[locator] = {"published": True, "has_changes": False}
-        unit = self.find(locator)
-        self.rendered_children[locator] = [child["id"] for child in unit.get("child_info", {}).get("children", [])]
 
     def publish_sequential(self, locator):
         self.published[locator] = {"published": True, "has_changes": False}

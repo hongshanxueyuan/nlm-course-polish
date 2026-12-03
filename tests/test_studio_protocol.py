@@ -36,8 +36,6 @@ class StudioTransport:
         self.studio = studio
         self.headers = {}
         self.cookies = Cookies()
-        self.learner_requests = []
-        self.learner_orders = []
         self.publish_requests = []
         self.delete_requests = []
         self.requests = []
@@ -48,6 +46,7 @@ class StudioTransport:
         path = unquote(parsed.path)
         self.requests.append({
             "method": method,
+            "host": parsed.netloc,
             "path": path,
             "params": copy.deepcopy(kwargs.get("params")),
             "headers": copy.deepcopy(kwargs.get("headers", {})),
@@ -58,11 +57,6 @@ class StudioTransport:
                 and self.delete_requests and self.fail_course_reads_after_delete):
             self.fail_course_reads_after_delete -= 1
             return Response({}, 502)
-        if parsed.netloc.startswith("courses.") and path.startswith("/xblock/") and method == "GET":
-            locator = path.removeprefix("/xblock/")
-            self.learner_requests.append((parsed.netloc, locator))
-            self.learner_orders.append((locator, list(self.studio.rendered_children.get(locator, []))))
-            return Response("", text=self.studio.get_learner_block(locator))
         if path == f"/course/{COURSE}":
             if kwargs.get("params") == {"format": "concise"}:
                 return Response(self.studio.get_course_structure(COURSE))
@@ -147,24 +141,17 @@ def test_course_entry_verifies_actual_studio_poll_read_shape(tmp_path):
         ("POST", f"/xblock/{TRAINING}", {"publish": "make_public"}),
     ]
     assert all(request["headers"]["X-CSRFToken"] == "csrf" for request in publication_requests)
+    last_publish = max(index for index, request in enumerate(transport.requests)
+                       if request["headers"].get("X-HTTP-Method-Override") == "PATCH")
+    assert any(index > last_publish and request["method"] == "GET"
+               and request["path"] == f"/xblock/{course.created[0]}"
+               for index, request in enumerate(transport.requests))
+    assert {request["host"] for request in transport.requests} == {
+        urlsplit(course_identity(URL)["studio_base"]).netloc
+    }
 
 
-def test_studio_client_reads_rendered_vertical_through_lms_session():
-    course = FakeStudio()
-    transport = StudioTransport(course)
-    studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
-                          session_factory=lambda: transport)
-
-    learner_html = studio.get_learner_block(UNIT)
-
-    assert f'data-usage-id="{UNIT}"' in learner_html
-    assert transport.learner_requests == [("courses.uat.firacademy.com", UNIT)]
-    assert [learner_html.index(locator) for locator in (LESSON, SUMMARY, DISCUSSION)] == sorted(
-        learner_html.index(locator) for locator in (LESSON, SUMMARY, DISCUSSION)
-    )
-
-
-def test_run_course_uses_rendered_order_when_published_outline_omits_vertical_children(tmp_path):
+def test_run_course_uses_studio_saved_order_without_lms_requests(tmp_path):
     course = FakeStudio()
     transport = StudioTransport(course)
     studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
@@ -180,8 +167,11 @@ def test_run_course_uses_rendered_order_when_published_outline_omits_vertical_ch
     assert second_unit["attempts"] == 0
     assert first_publish_requests == [SECTION, TRAINING]
     assert transport.publish_requests == first_publish_requests
-    assert any(locator == TRAINING for _host, locator in transport.learner_requests)
-    assert transport.learner_orders[-1] == (TRAINING, [PROBLEM, course.created[0]])
+    assert [child["id"] for child in course.find(TRAINING)["child_info"]["children"]] == [
+        PROBLEM, course.created[0],
+    ]
+    studio_host = urlsplit(course_identity(URL)["studio_base"]).netloc
+    assert {request["host"] for request in transport.requests} == {studio_host}
 
 
 def test_delete_write_requires_readback_and_recovery_does_not_repeat_delete(tmp_path):
