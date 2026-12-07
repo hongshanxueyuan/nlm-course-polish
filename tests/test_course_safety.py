@@ -43,6 +43,41 @@ def test_http_is_rejected_before_credentials_can_be_used(monkeypatch, capsys, tm
     assert json.loads(capsys.readouterr().out)['error'] == 'invalid_course'
 
 
+def test_validate_plan_is_offline_and_does_not_echo_course_content(monkeypatch, capsys, tmp_path):
+    studio = FakeStudio()
+    initial = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=None, work_root=tmp_path)
+    assert initial['status'] == 'analysis_required'
+    directory = Path(initial['work_dir'])
+    snapshot = json.loads((directory / 'analysis-input.json').read_text(encoding='utf-8'))
+    proposal = analysis_plan(snapshot)
+    proposal['interactions'][0]['question'] = 'PRIVATE_COURSE_INTERACTION'
+    proposal_path = directory / 'proposed-plan.json'
+    proposal_path.write_text(json.dumps(proposal), encoding='utf-8')
+
+    def no_remote_access(*args, **kwargs):
+        raise AssertionError('validation must not access a remote service')
+
+    monkeypatch.setattr(nlm_course_polish, 'StudioClient', no_remote_access)
+    monkeypatch.setattr(nlm_course_polish, 'FileMCP', no_remote_access)
+    monkeypatch.setattr(sys, 'argv', ['nlm_course_polish', 'validate', URL, '--work-root', str(tmp_path),
+                                    '--plan', str(proposal_path)])
+    assert nlm_course_polish.main() == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)['status'] == 'valid'
+    assert json.loads(output)['interaction_count'] == 1
+    assert 'PRIVATE_COURSE_INTERACTION' not in output
+    assert not (directory / 'plan.json').exists()
+    assert not (directory / 'actions.json').exists()
+    assert not studio.created and not studio.deleted and not studio.published
+
+    proposal['source_fingerprint'] = 'stale'
+    proposal_path.write_text(json.dumps(proposal), encoding='utf-8')
+    assert nlm_course_polish.main() == 1
+    invalid = json.loads(capsys.readouterr().out)
+    assert invalid['status'] == 'failed' and invalid['error'] == 'invalid_plan'
+    assert not studio.created and not studio.deleted and not studio.published
+
+
 def test_empty_or_incomplete_teaching_content_stops_before_writes(tmp_path):
     class MissingLecture(FakeMCP):
         def get_runtime_course_content(self, tenant, course_id):

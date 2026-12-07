@@ -20,7 +20,7 @@ INTERACTIONS = {"poll", "survey", "discussion", "word_cloud", "debate"}
 # Course satisfaction is a learner input activity, though it is not an interaction
 # type the planner may create. A post-quiz survey already occupies that activity slot.
 POST_QUIZ_INTERACTIONS = INTERACTIONS | {"course_satisfaction"}
-INVENTORY_TYPES = INTERACTIONS | {"edx_sga", "course_satisfaction"}
+INVENTORY_TYPES = INTERACTIONS | {"course_satisfaction"}
 POST_QUIZ_OPERATION_PREFIX = "__post_quiz__:"
 
 

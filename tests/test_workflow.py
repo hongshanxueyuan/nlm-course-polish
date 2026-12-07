@@ -183,6 +183,37 @@ def test_question_content_read_failure_does_not_block_course_analysis(tmp_path):
     assert not list(tmp_path.rglob("source-questions.json"))
 
 
+def test_existing_assignment_is_preserved_without_reading_its_content(tmp_path):
+    assignment = loc("edx_sga", "assignment")
+
+    class AssignmentStudio(FakeStudio):
+        def __init__(self):
+            super().__init__()
+            self.find(TRAINING)["child_info"]["children"].insert(1, node(assignment, "现有组件"))
+            self.blocks[assignment] = {"id": assignment, "data": "ASSIGNMENT_CONTENT_MUST_NOT_BE_READ"}
+            self.assignment_reads = 0
+
+        def get_block(self, locator):
+            if locator == assignment:
+                self.assignment_reads += 1
+            return super().get_block(locator)
+
+    studio = AssignmentStudio()
+    result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+
+    assert result["status"] == "complete"
+    assert studio.assignment_reads == 0
+    assert studio.find(assignment) is not None
+    assert studio.blocks[assignment]["data"] == "ASSIGNMENT_CONTENT_MUST_NOT_BE_READ"
+    assert [child["id"] for child in studio.find(TRAINING)["child_info"]["children"]] == [
+        PROBLEM, assignment, studio.created[0],
+    ]
+    analysis = json.loads(next(tmp_path.rglob("analysis-input.json")).read_text(encoding="utf-8"))
+    assert assignment in analysis["studio"]
+    assert all(item["id"] != assignment for item in analysis["inventory"])
+    assert "ASSIGNMENT_CONTENT_MUST_NOT_BE_READ" not in json.dumps(analysis)
+
+
 def test_full_course_creates_verifies_orders_and_publishes_one_poll(tmp_path):
     studio = FakeStudio()
     result = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=analysis_plan,
