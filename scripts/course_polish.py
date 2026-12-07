@@ -247,7 +247,8 @@ def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
                 if not isinstance(vertical.get("blocks"), list):
                     raise WorkflowError("source_mismatch", "实时课程讲解内容不完整。")
                 texts = {" ".join(block["text"].split()) for block in vertical["blocks"]
-                         if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"].strip()}
+                         if isinstance(block, dict) and block.get("category") in (None, "html", "imagesgallery")
+                         and isinstance(block.get("text"), str) and block["text"].strip()}
                 runtime_distinct_text_counts[vertical_id] = len(texts)
     teaching = {node["id"] for node in studio_index.values()
                 if node["category"] == "vertical" and node["name"].strip() == "赋能内容"}
@@ -327,15 +328,13 @@ def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str,
 
     training = [node for node in index.values()
                 if node["category"] == "vertical" and node["name"].strip() == "在线训战"]
-    teaching = {node["id"] for node in index.values()
-                if node["category"] == "vertical" and node["name"].strip() == "赋能内容"}
     runtime = copy.deepcopy(runtime)
     for chapter in runtime["chapters"]:
         for section in chapter["sections"]:
             for vertical in section["verticals"]:
-                if vertical.get("block_location") not in teaching:
-                    vertical["blocks"] = []
-
+                vertical["blocks"] = [block for block in vertical["blocks"]
+                                      if isinstance(block, dict)
+                                      and block.get("category") in (None, "html", "imagesgallery")]
     uncertain = _adopt_completed_creations(index, studio, records, previous_plan, records_path)
     inventory = []
     for block in index.values():

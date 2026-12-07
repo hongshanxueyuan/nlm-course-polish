@@ -221,6 +221,60 @@ def test_analysis_uses_live_mcp_and_current_studio_without_offline_structure(tmp
                for item in analysis["inventory"])
 
 
+def test_analysis_includes_other_teaching_units_and_fingerprints_them_without_quiz_content(tmp_path):
+    extra_unit = loc("vertical", "extra_teaching")
+    extra_lesson = loc("html", "extra_lesson")
+    studio = FakeStudio()
+    studio.find(SECTION)["child_info"]["children"].insert(
+        1, node(extra_unit, "补充讲解", [node(extra_lesson, "讲解")])
+    )
+
+    class ExtraLessonMCP(FakeMCP):
+        def __init__(self, text):
+            self.text = text
+
+        def get_runtime_course_content(self, tenant, course_id):
+            runtime = super().get_runtime_course_content(tenant, course_id)
+            runtime["chapters"][0]["sections"][0]["verticals"].insert(1, {
+                "block_location": extra_unit, "name": "补充讲解", "blocks": [
+                    {"category": "html", "name": "讲解", "text": self.text},
+                    {"category": "problem", "name": "原题", "text": "QUIZ_CONTENT_MUST_NOT_BE_INCLUDED"},
+                ],
+            })
+            return runtime
+
+    first = run_course(URL, mcp=ExtraLessonMCP("额外的业务场景"), studio=studio,
+                       analyze=None, work_root=tmp_path)
+    assert first["status"] == "analysis_required"
+    analysis = json.loads(next(tmp_path.rglob("analysis-input.json")).read_text(encoding="utf-8"))
+    verticals = analysis["runtime"]["chapters"][0]["sections"][0]["verticals"]
+    extra = next(vertical for vertical in verticals if vertical["block_location"] == extra_unit)
+    assert extra["blocks"] == [{"category": "html", "name": "讲解", "text": "额外的业务场景"}]
+    assert "QUIZ_CONTENT_MUST_NOT_BE_INCLUDED" not in json.dumps(analysis)
+
+    stale_plan = analysis_plan(analysis)
+    second = run_course(URL, mcp=ExtraLessonMCP("更新后的业务场景"), studio=studio,
+                        analyze=lambda _: stale_plan, work_root=tmp_path)
+    assert second["status"] == "failed"
+    assert second["error"] == "invalid_plan"
+    assert not studio.created and not studio.deleted and not studio.published
+
+
+def test_quiz_content_cannot_replace_missing_teaching_content(tmp_path):
+    class MissingSummaryMCP(FakeMCP):
+        def get_runtime_course_content(self, tenant, course_id):
+            runtime = super().get_runtime_course_content(tenant, course_id)
+            blocks = runtime["chapters"][0]["sections"][0]["verticals"][0]["blocks"]
+            blocks[1] = {"category": "problem", "name": "原题", "text": "This is not teaching content."}
+            return runtime
+
+    studio = FakeStudio()
+    result = run_course(URL, mcp=MissingSummaryMCP(), studio=studio, analyze=analysis_plan, work_root=tmp_path)
+    assert result["status"] == "failed"
+    assert result["error"] == "source_mismatch"
+    assert not studio.created and not studio.published
+
+
 def test_timeout_after_configuration_is_verified_and_rerun_does_not_duplicate(tmp_path):
     class TimeoutAfterSave(FakeStudio):
         def configure_poll(self, parent, locator, fields):

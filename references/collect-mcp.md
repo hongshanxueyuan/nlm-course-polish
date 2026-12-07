@@ -2,7 +2,7 @@
 
 使用 `locate` 返回的 `tenant`、完整 `course_id` 和 `work_dir`。只调用实时课程 MCP 的 `get_lms_base(tenant)` 和 `get_runtime_course_content(tenant, course_id)`，分别将其 `structuredContent` 保存为 `mcp-lms-base.json`、`mcp-runtime.json`。不要调用非实时的 `get_course_structure`；课程结构和既有互动由运行脚本通过 Studio API 实时读取，因此不要在实时 MCP 请求中启用题目或互动包含选项。
 
-MCP 返回的地址必须是服务实际返回值，不是请求参数的回显。运行脚本会核对实时来源环境、course key、章/节/单元定位及 Studio 当前父级；随后从 Studio 当前大纲读取组件结构，并从 XBlock API 读取互动配置。习题只保留结构定位，不读取题干、选项、答案或解析。不要使用叶子标题或顺序推断组件身份。
+MCP 返回的地址必须是服务实际返回值，不是请求参数的回显。运行脚本会核对实时来源环境、course key、章/节/单元定位及 Studio 当前父级；保留各单元的 HTML 和 imagesgallery 内容，从 Studio 当前大纲读取组件结构，并从 XBlock API 读取互动配置。习题只保留结构定位，不读取题干、选项、答案或解析。不要使用叶子标题或顺序推断组件身份。
 
 发布校验只读取 Studio：用当前 Studio 大纲核对保存后的组件及顺序，用 Studio 发布大纲核对小节和单元的 `published` / `has_changes` 状态；发布树包含 vertical 子组件列表时，也逐项对比顺序。vertical 发布树省略子组件时，以 Studio 当前树和 `get_block` 回读互动数据核对完整性，并结合发布状态确认无待发布改动。不要请求 LMS 学员端页面或按浏览器渲染结果校验。
 
