@@ -204,7 +204,7 @@ def _index_tree(tree: Any, course_id: str, *, publication: bool = False) -> dict
 
 
 def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
-                studio_index: dict[str, dict[str, Any]]) -> None:
+                studio_index: dict[str, dict[str, Any]], *, allow_source_gaps: bool = False) -> None:
     base = _json_value(base)
     if isinstance(base, dict):
         base = base.get("lms_base") or base.get("result")
@@ -234,10 +234,14 @@ def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
     for chapter in chapters:
         chapter_id = match(chapter, "chapter", root)
         if not isinstance(chapter.get("sections"), list):
+            if allow_source_gaps:
+                continue
             raise WorkflowError("source_mismatch", "实时课程节结构不完整。")
         for section in chapter["sections"]:
             section_id = match(section, "sequential", chapter_id)
             if not isinstance(section.get("verticals"), list):
+                if allow_source_gaps:
+                    continue
                 raise WorkflowError("source_mismatch", "实时课程单元结构不完整。")
             for vertical in section["verticals"]:
                 vertical_id = match(vertical, "vertical", section_id)
@@ -245,6 +249,9 @@ def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
                     raise WorkflowError("source_mismatch", "实时课程单元定位重复。")
                 runtime_verticals.add(vertical_id)
                 if not isinstance(vertical.get("blocks"), list):
+                    if allow_source_gaps:
+                        runtime_distinct_text_counts[vertical_id] = None
+                        continue
                     raise WorkflowError("source_mismatch", "实时课程讲解内容不完整。")
                 texts = {" ".join(block["text"].split()) for block in vertical["blocks"]
                          if isinstance(block, dict) and block.get("category") in (None, "html", "imagesgallery")
@@ -252,9 +259,13 @@ def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
                 runtime_distinct_text_counts[vertical_id] = len(texts)
     teaching = {node["id"] for node in studio_index.values()
                 if node["category"] == "vertical" and node["name"].strip() == "赋能内容"}
-    if not teaching.issubset(runtime_verticals):
+    if not allow_source_gaps and not teaching.issubset(runtime_verticals):
         raise WorkflowError("source_mismatch", "实时课程内容缺少 Studio 中的赋能内容单元。")
     for locator in teaching:
+        if locator not in runtime_verticals or runtime_distinct_text_counts.get(locator) is None:
+            if allow_source_gaps:
+                continue
+            raise WorkflowError("source_mismatch", "实时课程内容缺少 Studio 中的赋能内容单元。")
         parent = studio_index[locator]["parent"]
         if sum(studio_index[other]["parent"] == parent for other in teaching) != 1:
             continue
@@ -263,6 +274,8 @@ def _verify_mcp(identity: CourseIdentity, base: Any, runtime: Any,
         lecture_components = [child for child in text_components if child["name"].strip() != "本节要点"]
         required = len(lecture_components) + int(len(lecture_components) != len(text_components))
         if not lecture_components or runtime_distinct_text_counts[locator] < required:
+            if allow_source_gaps:
+                continue
             raise WorkflowError("source_mismatch", "实时讲解缺失或无法覆盖 Studio 中的教学内容。")
 
 
@@ -305,9 +318,14 @@ def _fingerprint(stable: dict[str, Any], records: dict[str, Any], uncertain: set
         structure[locator]["children"] = children
     runtime = copy.deepcopy(stable["runtime"])
     for chapter in runtime["chapters"]:
+        if not isinstance(chapter, dict) or not isinstance(chapter.get("sections"), list):
+            continue
         for section in chapter["sections"]:
+            if not isinstance(section, dict) or not isinstance(section.get("verticals"), list):
+                continue
             for vertical in section["verticals"]:
-                vertical["blocks"] = sorted(vertical["blocks"], key=lambda block: json.dumps(block, ensure_ascii=False, sort_keys=True))
+                if isinstance(vertical, dict) and isinstance(vertical.get("blocks"), list):
+                    vertical["blocks"] = sorted(vertical["blocks"], key=lambda block: json.dumps(block, ensure_ascii=False, sort_keys=True))
     saved_inventory = []
     for item in inventory:
         if item["id"] not in owned:
@@ -319,19 +337,25 @@ def _fingerprint(stable: dict[str, Any], records: dict[str, Any], uncertain: set
 
 
 def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str, Any],
-             previous_plan: Any, records_path: Path) -> dict[str, Any]:
+             previous_plan: Any, records_path: Path, *, allow_source_gaps: bool = False) -> dict[str, Any]:
     course_id, tenant = identity["course_id"], identity["tenant"]
     index = _index_tree(studio.get_course_structure(course_id), course_id)
     base = mcp.get_lms_base(tenant)
     runtime = _json_value(mcp.get_runtime_course_content(tenant, course_id))
-    _verify_mcp(identity, base, runtime, index)
+    _verify_mcp(identity, base, runtime, index, allow_source_gaps=allow_source_gaps)
 
     training = [node for node in index.values()
                 if node["category"] == "vertical" and node["name"].strip() == "在线训战"]
     runtime = copy.deepcopy(runtime)
     for chapter in runtime["chapters"]:
+        if not isinstance(chapter, dict) or not isinstance(chapter.get("sections"), list):
+            continue
         for section in chapter["sections"]:
+            if not isinstance(section, dict) or not isinstance(section.get("verticals"), list):
+                continue
             for vertical in section["verticals"]:
+                if not isinstance(vertical, dict) or not isinstance(vertical.get("blocks"), list):
+                    continue
                 vertical["blocks"] = [block for block in vertical["blocks"]
                                       if isinstance(block, dict)
                                       and block.get("category") in (None, "html", "imagesgallery")]
@@ -351,9 +375,46 @@ def _collect(identity: CourseIdentity, mcp: Any, studio: Any, records: dict[str,
               "training": training, "inventory": inventory}
     return {**stable, "source_fingerprint": _fingerprint(stable, records, uncertain)}
 
+def _gallery_caption_fingerprint(runtime: Any) -> str:
+    sequences: list[dict[str, Any]] = []
+    chapters = runtime.get("chapters") if isinstance(runtime, dict) else None
+    if isinstance(chapters, list):
+        for chapter in chapters:
+            if not isinstance(chapter, dict) or not isinstance(chapter.get("sections"), list):
+                continue
+            chapter_id = chapter.get("block_location")
+            for section in chapter["sections"]:
+                if not isinstance(section, dict) or not isinstance(section.get("verticals"), list):
+                    continue
+                section_id = section.get("block_location")
+                for vertical in section["verticals"]:
+                    if not isinstance(vertical, dict) or not isinstance(vertical.get("blocks"), list):
+                        continue
+                    vertical_id = vertical.get("block_location")
+                    captions = [
+                        {"order": order, "text": block.get("text")}
+                        for order, block in enumerate(vertical["blocks"])
+                        if isinstance(block, dict) and block.get("category") == "imagesgallery"
+                    ]
+                    if captions:
+                        sequences.append({
+                            "chapter": chapter_id,
+                            "section": section_id,
+                            "vertical": vertical_id,
+                            "captions": captions,
+                        })
+    sequences.sort(key=lambda item: tuple(str(item.get(key) or "") for key in ("chapter", "section", "vertical")))
+    payload = json.dumps(sequences, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _plan(analysis: dict[str, Any], plan: Any) -> list[dict[str, Any]]:
     if not isinstance(plan, dict) or plan.get("source_fingerprint") != analysis["source_fingerprint"]:
         raise WorkflowError("invalid_plan", "教学方案与本次课程快照不一致，需要重新分析。")
+    if ("caption_fingerprint" in plan
+            and (not isinstance(plan["caption_fingerprint"], str)
+                 or plan["caption_fingerprint"] != _gallery_caption_fingerprint(analysis.get("runtime")))):
+        raise WorkflowError("invalid_plan", "互动方案依据的 imagesgallery 字幕或页序已变化，需要重新分析。")
     course_analysis = plan.get("course_analysis")
     if not isinstance(course_analysis, dict) or not isinstance(course_analysis.get("facts"), list) or not course_analysis["facts"] or not isinstance(course_analysis.get("inferences"), list) or not isinstance(course_analysis.get("sections"), list):
         raise WorkflowError("invalid_plan", "方案缺少整课事实、推断或逐节分析。")
@@ -1460,7 +1521,8 @@ def run_course(course_url: str, *, mcp: Any, studio: Any, analyze: Any, work_roo
         if not isinstance(actions, dict) or actions and not isinstance(previous_plan.get("analysis") if isinstance(previous_plan, dict) else None, dict):
             raise WorkflowError("invalid_checkpoint", "已有操作记录缺少对应的已保存方案，无法安全续跑。")
 
-        analysis = _collect(identity, mcp, studio, actions, previous_plan, actions_path)
+        analysis = _collect(identity, mcp, studio, actions, previous_plan, actions_path,
+                            allow_source_gaps=analyze is None)
         _atomic_json(directory / "analysis-input.json", _analysis_input(analysis))
         proposed = analyze(analysis) if analyze else None
         if proposed is None:
