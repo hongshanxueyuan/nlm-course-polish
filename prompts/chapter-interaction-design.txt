@@ -32,7 +32,7 @@
 
 ## 输出与状态
 
-在协调方为本章指定的两个路径中分别保存 `chapter-report.md` 与 `chapter-result.json`。结果 JSON 必须回显协调方提供的本章 locator、`source_fingerprint` 和 `input_fingerprint`，不改写指纹；只输出本章互动。每个互动 ID 必须确定性绑定所属章节和小节，严格使用 `interaction:{chapter.locator}:{section.locator}`，将占位符替换为包内原始 locator；不要使用随机值或仅用序号。这样即使各章 agent 相互隔离，ID 也能保持全课程唯一。
+在协调方为本章指定的两个路径中分别保存 `chapter-report.md` 与 `chapter-result.json`。结果 JSON 必须原样回显章节包中的 `chapter.locator`、`source_fingerprint` 和 `input_fingerprint`，不改写指纹；只输出本章互动。每个互动 ID 必须确定性绑定所属章节和小节，严格使用 `interaction:{chapter.locator}:{section.locator}`，将占位符替换为包内原始 locator；不要使用随机值或仅用序号。这样即使各章 agent 相互隔离，ID 也能保持全课程唯一。
 
 结果结构：
 
@@ -40,7 +40,7 @@
 {
   "chapter": "输入中的 chapter.locator",
   "source_fingerprint": "输入中的原值",
-  "input_fingerprint": "协调方提供的本章输入指纹",
+  "input_fingerprint": "原样回显章节包中的本章输入指纹",
   "status": "complete",
   "sections": [
     {

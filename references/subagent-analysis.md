@@ -21,6 +21,8 @@ For each scheduled chapter, give its fresh-context agent only:
 - absolute paths to `prompts/chapter-interaction-design.txt`, `references/chapter-workflow.md`, and `references/analysis-plan.md`;
 - that entry’s absolute `chapter-report.md` and `chapter-result.json` output paths.
 
+Tell the agent to copy the packet’s `input_fingerprint` unchanged into `chapter-result.json`, alongside its chapter locator and course `source_fingerprint`.
+
 Do not provide the full snapshot, course preanalysis, manifest, another chapter’s path, or other chapter reports/results. Do not paste chapter content or prompt text into the dispatch message. The agent must read its packet and references itself, use only its own chapter context, write only its two assigned artifacts, and never access or modify Studio. It returns a short status, artifact paths, interaction count, discussion/quota check, and skipped or failed reasons. Do not ask the agent to create or edit the coursewide plan.
 
 An agent must mark an uncompleted target skipped or failed with a reason, and preserve individually valid designs for other targets in its chapter as the result contract permits. If an agent fails, produces malformed output, or does not return, do not fabricate a successful result. Continue with independent chapter jobs and let `aggregate` record the missing or invalid chapter.
