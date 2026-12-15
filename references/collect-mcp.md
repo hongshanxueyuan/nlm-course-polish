@@ -49,4 +49,12 @@ for (let k = 0; k < calls.length; k++) {
 
 发布校验只读取 Studio：用当前 Studio 大纲核对保存后的组件及顺序，用 Studio 发布大纲核对小节和单元的 `published` / `has_changes` 状态；发布树包含 vertical 子组件列表时，也逐项对比顺序。vertical 发布树省略子组件时，以 Studio 当前树和 `get_block` 回读互动数据核对完整性，并结合发布状态确认无待发布改动。不要请求 LMS 学员端页面或按浏览器渲染结果校验。
 
-来源缺口容忍仅适用于 `run` 无 `--plan` 的分析快照采集。使用 `run --plan` 执行写入时，课程来源缺口会导致安全校验失败；应重新获取并核对当前来源后再处理。
+## 题后互动替换、串行写入与发布门槛
+
+用户要求更新课程时，先运行本地 `validate` 并确认返回 `valid`，再运行 `run --plan`。`run --plan` 会在创建 Studio 客户端之前再次检查本地快照、方案、`aggregation.json`、逐节状态和来源缺口；之后核对当前课程身份、Studio 结构及实时字幕页序。不要在章节分析批次仍运行时启动写入。
+
+来源缺口不一概阻止部分方案。若快照含 `source_gaps`，方案必须是 `partial`、为所有 Studio 小节提供聚合状态，并且缺口小节没有互动 ID；该节需显式标为可安全跳过/失败的状态，或为正常非目标。可接受的缺口状态为 `skipped`、`failed`、`classification_unavailable`、`ambiguous_enabling_unit`、`ambiguous_training_unit`、`gallery_missing`、`gallery_caption_empty_or_unreadable`、`result_unavailable`、`invalid_plan`、`duplicate_interaction_id`。缺口落在正常非目标小节时也可标为 `overview`、`no_structural_pair`、`excluded_special_chapter` 或 `not_target`。未覆盖的缺口、标为可执行目标的缺口小节、或缺少上述聚合状态时，`validate` 会在 Studio 访问前拒绝方案。缺口对应的其他章节仍可继续处理。
+
+写入只针对目标小节“在线训战”单元最后一道题之后的互动。已有 `poll`、`survey`、`discussion`、`word_cloud`、`debate` 或 `course_satisfaction` 时，逐个删除所有此区域内可确认的互动，再创建本次方案中的互动；若没有互动，则追加一个。题目、题间互动、题后非互动组件、非目标小节和独立满意度调查章保留。类型、边界、顺序或组件内容无法确认时停止该小节，不猜测。
+
+删除前保存逐组件检查点，删除后回读 Studio 大纲并确认该组件已消失，再处理下一个目标。续跑时将检查点与当前结构和原顺序逐项对账；旧版单讨论检查点只有在组件清单、原位置和删除状态均能安全还原时才迁移，状态不明则停止。新互动保存后回读 `get_block` 与当前大纲，确认互动内容和最终组件顺序，再发布对应的 vertical 和 sequential。Studio 读取、删除、创建、配置、排序、发布及其回读均串行执行；失败或未确认的小节不发布，其他独立目标继续处理。具体入口和检查点规则见 `SKILL.md` 第 7 步。

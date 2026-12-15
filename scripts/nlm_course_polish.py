@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .chapter_analysis import aggregate_chapter_results, prepare_chapter_inputs
-from .course_polish import WorkflowError, _course_dir, _json_value, _plan, course_identity, run_course
+from .course_polish import (WorkflowError, _aggregate_section_statuses, _course_dir, _json_value,
+                            _plan, _validate_plan_source_gaps, course_identity, run_course)
 from .studio import StudioClient
 
 
@@ -55,6 +56,44 @@ def _read_plan(path: Path) -> Any:
     return plan
 
 
+def _read_snapshot(directory: Path, identity: dict[str, str]) -> dict[str, Any]:
+    try:
+        analysis = json.loads((directory / "analysis-input.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorkflowError("invalid_snapshot", "本地课程快照不可读取。") from exc
+    if (not isinstance(analysis, dict) or analysis.get("identity") != identity
+            or not isinstance(analysis.get("source_fingerprint"), str)
+            or not isinstance(analysis.get("studio"), dict)
+            or not isinstance(analysis.get("training"), list)
+            or ("source_gaps" in analysis and not isinstance(analysis.get("source_gaps"), list))):
+        raise WorkflowError("invalid_snapshot", "本地课程快照与目标课程不一致或不完整。")
+    return analysis
+
+
+def _validate_aggregate_artifact(directory: Path, plan: Any) -> None:
+    if not isinstance(plan, dict) or "artifact_owner" not in plan:
+        return
+    try:
+        summary = json.loads((directory / "aggregation.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorkflowError("invalid_plan", "整课聚合状态不可读取，不能运行聚合方案。") from exc
+    if (not isinstance(summary, dict)
+            or summary.get("artifact_owner") != "course-polish-coordinator"
+            or summary.get("status") != plan.get("analysis_status")
+            or summary.get("source_fingerprint") != plan.get("source_fingerprint")
+            or summary.get("plan_file") != "proposed-plan.json"):
+        raise WorkflowError("invalid_plan", "聚合摘要与题后互动方案不一致，需要重新汇总并校验。")
+
+
+def _validate_local_plan(directory: Path, identity: dict[str, str], plan: Any) -> list[dict[str, Any]]:
+    analysis = _read_snapshot(directory, identity)
+    interactions = _plan(analysis, plan)
+    statuses = _aggregate_section_statuses(analysis, plan)
+    _validate_plan_source_gaps(analysis, plan, statuses)
+    _validate_aggregate_artifact(directory, plan)
+    return interactions
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -74,26 +113,21 @@ def main() -> int:
             if not args.plan:
                 raise WorkflowError("invalid_plan", "校验方案时必须提供方案文件。")
             try:
-                analysis = json.loads((directory / "analysis-input.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise WorkflowError("invalid_snapshot", "本地课程快照不可读取。") from exc
-            if (not isinstance(analysis, dict) or analysis.get("identity") != identity
-                    or not isinstance(analysis.get("source_fingerprint"), str)
-                    or not isinstance(analysis.get("studio"), dict)
-                    or not isinstance(analysis.get("training"), list)):
-                raise WorkflowError("invalid_snapshot", "本地课程快照与目标课程不一致或不完整。")
-            try:
-                interactions = _plan(analysis, _read_plan(args.plan))
+                interactions = _validate_local_plan(directory, identity, _read_plan(args.plan))
             except (KeyError, TypeError) as exc:
                 raise WorkflowError("invalid_snapshot", "本地课程快照结构无效。") from exc
             result = {"status": "valid", "interaction_count": len(interactions), "work_dir": str(directory)}
         else:
-            studio = StudioClient(identity)
             if args.plan:
                 plan = _read_plan(args.plan)
+                try:
+                    _validate_local_plan(directory, identity, plan)
+                except (KeyError, TypeError) as exc:
+                    raise WorkflowError("invalid_snapshot", "本地课程快照结构无效。") from exc
                 analyze = lambda analysis: plan
             else:
                 analyze = None
+            studio = StudioClient(identity)
             result = run_course(args.course_url, mcp=FileMCP(directory), studio=studio, analyze=analyze,
                                 work_root=args.work_root)
     except WorkflowError as exc:

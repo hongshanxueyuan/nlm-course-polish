@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 from scripts import nlm_course_polish
-from scripts.course_polish import run_course
-from tests.test_workflow import COURSE, TRAINING, FakeMCP, FakeStudio, UNIT, URL, analysis_plan
+from scripts.course_polish import _gallery_caption_fingerprint, run_course
+from tests.test_workflow import CHAPTER, COURSE, SECTION, TRAINING, FakeMCP, FakeStudio, UNIT, URL, analysis_plan
 
 
 def locate(monkeypatch, capsys, root, url):
@@ -75,6 +75,43 @@ def test_validate_plan_is_offline_and_does_not_echo_course_content(monkeypatch, 
     assert nlm_course_polish.main() == 1
     invalid = json.loads(capsys.readouterr().out)
     assert invalid['status'] == 'failed' and invalid['error'] == 'invalid_plan'
+    assert not studio.created and not studio.deleted and not studio.published
+
+
+def test_run_plan_requires_a_locally_validated_aggregate_before_studio_access(monkeypatch, capsys, tmp_path):
+    studio = FakeStudio()
+    initial = run_course(URL, mcp=FakeMCP(), studio=studio, analyze=None, work_root=tmp_path)
+    directory = Path(initial["work_dir"])
+    snapshot = json.loads((directory / "analysis-input.json").read_text(encoding="utf-8"))
+    plan = analysis_plan(snapshot)
+    plan["interactions"] = []
+    plan.update({
+        "artifact_owner": "course-polish-coordinator",
+        "analysis_status": "partial",
+        "caption_fingerprint": _gallery_caption_fingerprint(snapshot["runtime"]),
+        "section_statuses": [{
+            "chapter": CHAPTER,
+            "section": SECTION,
+            "status": "result_unavailable",
+            "reason": "chapter_result_missing",
+            "interaction_ids": [],
+        }],
+    })
+    proposal_path = directory / "proposed-plan.json"
+    proposal_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+    def no_remote_access(*args, **kwargs):
+        raise AssertionError("run --plan must validate the aggregate before connecting to Studio or MCP")
+
+    monkeypatch.setattr(nlm_course_polish, "StudioClient", no_remote_access)
+    monkeypatch.setattr(nlm_course_polish, "FileMCP", no_remote_access)
+    monkeypatch.setattr(sys, "argv", ["nlm_course_polish", "run", URL, "--work-root", str(tmp_path),
+                                      "--plan", str(proposal_path)])
+
+    assert nlm_course_polish.main() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "failed" and result["error"] == "invalid_plan"
+    assert not (directory / "actions.json").exists()
     assert not studio.created and not studio.deleted and not studio.published
 
 
