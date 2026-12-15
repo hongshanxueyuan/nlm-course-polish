@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scripts.course_polish import WorkflowError, run_course
+from scripts.course_polish import WorkflowError, _gallery_caption_fingerprint, run_course
 
 
 COURSE = "course-v1:FIRAx+101+20261101"
@@ -286,6 +286,45 @@ def test_analysis_includes_other_teaching_units_and_fingerprints_them_without_qu
     stale_plan = analysis_plan(analysis)
     second = run_course(URL, mcp=ExtraLessonMCP("更新后的业务场景"), studio=studio,
                         analyze=lambda _: stale_plan, work_root=tmp_path)
+    assert second["status"] == "failed"
+    assert second["error"] == "invalid_plan"
+    assert not studio.created and not studio.deleted and not studio.published
+
+
+
+def test_two_stage_plan_rejects_reordered_gallery_captions(tmp_path):
+    class GalleryMCP(FakeMCP):
+        def __init__(self, reverse=False):
+            self.reverse = reverse
+
+        def get_runtime_course_content(self, tenant, course_id):
+            runtime = super().get_runtime_course_content(tenant, course_id)
+            captions = [
+                {"category": "imagesgallery", "text": "First caption"},
+                {"category": "imagesgallery", "text": "Second caption"},
+            ]
+            if self.reverse:
+                captions.reverse()
+            runtime["chapters"][0]["sections"][0]["verticals"][0]["blocks"].extend(captions)
+            return runtime
+
+    studio = FakeStudio()
+    first = run_course(URL, mcp=GalleryMCP(), studio=studio, analyze=None, work_root=tmp_path)
+    assert first["status"] == "analysis_required"
+    snapshot = json.loads(next(tmp_path.rglob("analysis-input.json")).read_text(encoding="utf-8"))
+    plan = analysis_plan(snapshot)
+    plan["caption_fingerprint"] = _gallery_caption_fingerprint(snapshot["runtime"])
+
+    captured = {}
+
+    def return_stale_plan(current_analysis):
+        captured["source_fingerprint"] = current_analysis["source_fingerprint"]
+        return plan
+
+    second = run_course(URL, mcp=GalleryMCP(reverse=True), studio=studio,
+                        analyze=return_stale_plan, work_root=tmp_path)
+
+    assert captured["source_fingerprint"] == snapshot["source_fingerprint"]
     assert second["status"] == "failed"
     assert second["error"] == "invalid_plan"
     assert not studio.created and not studio.deleted and not studio.published

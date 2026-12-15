@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .chapter_analysis import aggregate_chapter_results, prepare_chapter_inputs
 from .course_polish import WorkflowError, _course_dir, _json_value, _plan, course_identity, run_course
 from .studio import StudioClient
 
@@ -37,7 +38,7 @@ class FileMCP:
 
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="分析和发布课程互动")
-    parser.add_argument("action", choices=("locate", "run", "validate"))
+    parser.add_argument("action", choices=("locate", "run", "validate", "prepare-chapters", "aggregate"))
     parser.add_argument("course_url")
     parser.add_argument("--work-root", type=Path, default=Path.cwd())
     parser.add_argument("--plan", type=Path, help="由子 agent 根据 analysis-input.json 生成的方案")
@@ -65,6 +66,10 @@ def main() -> int:
             directory.mkdir(parents=True, exist_ok=True)
             result = {"identity": identity, "work_dir": str(directory),
                       "mcp_files": ["mcp-lms-base.json", "mcp-runtime.json"]}
+        elif args.action == "prepare-chapters":
+            result = prepare_chapter_inputs(directory)
+        elif args.action == "aggregate":
+            result = aggregate_chapter_results(directory)
         elif args.action == "validate":
             if not args.plan:
                 raise WorkflowError("invalid_plan", "校验方案时必须提供方案文件。")
