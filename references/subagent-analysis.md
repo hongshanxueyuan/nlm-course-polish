@@ -1,38 +1,38 @@
-# Agent handoff protocol
+# 智能体交接约定
 
-This reference governs the coordinator and the two analysis stages. `course-preanalysis.txt` owns coursewide diagnosis. `chapter-interaction-design.txt` owns the design of one chapter at a time. The packet, status, and aggregation contract in `chapter-workflow.md` is authoritative for chapter eligibility and result handling; `analysis-plan.md` is authoritative for interaction fields. `SKILL.md` step 7 owns the post-quiz writer contract.
+本文件规定协调方与两个分析阶段之间的交接方式。`course-preanalysis.txt` 负责整课诊断；`chapter-interaction-design.txt` 负责逐章互动设计。章节资格、状态和结果处理以 `chapter-workflow.md` 为准；互动字段以 `analysis-plan.md` 为准；题后写入规则以 `SKILL.md` 第 7 步为准。
 
-## 1. Coursewide preanalysis
+## 1. 整课预分析
 
-Start one fresh-context agent for the whole-course diagnostic. Give it only the current user request, the absolute path to this run’s `analysis-input.json`, the absolute path to `prompts/course-preanalysis.txt`, and the work directory plus the two requested output paths. Do not paste the snapshot or prompt into the dispatch message.
+为整课诊断启动一个全新上下文的智能体。只向它提供本次用户请求、本次运行的 `analysis-input.json` 绝对路径、`prompts/course-preanalysis.txt` 绝对路径、工作目录，以及两个产物的指定路径。不要把快照或提示词全文粘贴到派遣消息中。
 
-Require the agent to read the snapshot and prompt in its own context, distinguish course facts from inferences, classify every Studio chapter and sequential, and save only `course-diagnostic.md` and `preanalysis.json`. It must not draft interaction copy, select generation targets, or call Studio write/publish operations. Ask it to return a brief status, course and audience summary, evidence gaps, and the absolute paths to both files.
+要求智能体在自己的上下文中读取快照和提示词，区分课程事实与推断，对 Studio 中的每个章节和顺序小节（sequential）分类，并且只保存 `course-diagnostic.md` 和 `preanalysis.json`。它不得撰写互动文案、选择生成目标或调用 Studio 写入／发布操作。请它返回简要状态、课程与受众摘要、证据缺口，以及两个文件的绝对路径。
 
-Before scheduling chapters, confirm both files exist and `preanalysis.json` preserves the snapshot fingerprint and covers every Studio chapter and sequential. Run `prepare-chapters`; fix an invalid preanalysis before dispatching chapter work. Do not infer classifications or repair missing course evidence on the agent’s behalf.
+派遣章节任务前，确认两个文件均已生成；`preanalysis.json` 保留快照指纹，并完整覆盖 Studio 中的所有章节和顺序小节（sequential）。然后运行 `prepare-chapters`；如果预分析无效，先修正再派遣章节任务。不要代替智能体推断分类，也不要替它补齐缺失的课程依据。
 
-## 2. Chapter dispatch
+## 2. 章节派遣
 
-Read the latest `chapter-jobs.json` as coordinator-owned scheduling data. Dispatch only entries listed in its ordered `batches`. Run at most three chapter agents at once, wait until every agent in the current batch has returned or failed, then continue to the next batch.
+协调方读取最新的 `chapter-jobs.json` 作为派遣依据。只派遣有序 `batches` 中列出的条目。每批最多同时运行三个章节智能体；等当前批次全部返回或失败后，再启动下一批。
 
-For each scheduled chapter, give its fresh-context agent only:
+为每个已排期章节启动全新上下文的智能体，且只提供以下内容：
 
-- the user’s specific request;
-- that entry’s absolute `chapter-input.json` path;
-- absolute paths to `prompts/chapter-interaction-design.txt`, `references/chapter-workflow.md`, and `references/analysis-plan.md`;
-- that entry’s absolute `chapter-report.md` and `chapter-result.json` output paths.
+- 用户针对本次任务的具体要求；
+- 该条目对应的 `chapter-input.json` 绝对路径；
+- `prompts/chapter-interaction-design.txt`、`references/chapter-workflow.md` 和 `references/analysis-plan.md` 的绝对路径；
+- 该条目对应的 `chapter-report.md` 和 `chapter-result.json` 输出路径。
 
-Tell the agent to copy the packet’s `input_fingerprint` unchanged into `chapter-result.json`, alongside its chapter locator and course `source_fingerprint`.
+要求智能体将章节包中的 `input_fingerprint` 原样写入 `chapter-result.json`，并同时回显章节定位符和课程 `source_fingerprint`。
 
-Do not provide the full snapshot, course preanalysis, manifest, another chapter’s path, or other chapter reports/results. Do not paste chapter content or prompt text into the dispatch message. The agent must read its packet and references itself, use only its own chapter context, write only its two assigned artifacts, and never access or modify Studio. It returns a short status, artifact paths, interaction count, discussion/quota check, and skipped or failed reasons. Do not ask the agent to create or edit the coursewide plan.
+不要提供整课快照、课程预分析、清单、其他章节路径或其他章节的报告／结果。不要在派遣消息中粘贴章节内容或提示词全文。智能体必须自行读取章节包和参考资料，只使用本章上下文，只写入分配给它的两个产物，且不得访问或修改 Studio。让智能体简要返回状态、产物路径、互动数量、讨论／配额检查结果，以及跳过或失败原因。不要让智能体创建或编辑整课方案。
 
-An agent must mark an uncompleted target skipped or failed with a reason, and preserve individually valid designs for other targets in its chapter as the result contract permits. If an agent fails, produces malformed output, or does not return, do not fabricate a successful result. Continue with independent chapter jobs and let `aggregate` record the missing or invalid chapter.
+未完成的目标小节必须标记为 `skipped` 或 `failed`，并写明原因；同一章节中其他有效设计按结果约定保留。如果智能体失败、产出格式错误或没有返回，不得伪造成功结果。继续处理独立章节任务，并由 `aggregate` 记录缺失或无效章节。
 
-## 3. Aggregate and verify
+## 3. 汇总与校验
 
-After all batches finish, run `aggregate`. The coordinator validates the shared snapshot, preanalysis, current packet files, manifest ownership and batch order before reading results. A corrupted or stale shared source, manifest, packet set, or final plan contract makes aggregation unsafe and must be reported. A failure confined to one chapter must remain explicit while other chapters with valid results remain eligible for a partial plan.
+所有批次结束后运行 `aggregate`。协调方会在读取结果前校验共享快照、预分析、当前章节包、清单归属和批次顺序。共享来源、清单、章节包集合或最终方案约定损坏或过期时，必须报告原因；仅单个章节失败时，仍允许其他章节有效结果进入部分方案。
 
-Check `aggregation.json` and `design-report.md` for every chapter and sequential status, failure reason, and report path. Confirm the plan exists only when at least one interaction passed local validation. Then run `validate` against `proposed-plan.json`; it checks the snapshot, aggregate summary, section statuses, and source-gap rules locally without contacting Studio. If the snapshot has source gaps, the coordinator plan must be `partial`, include every section status, and mark each affected section with a safe no-interaction status; see `chapter-workflow.md` for the accepted statuses. A missing, stale, failed, invalid, or source-unavailable result is never interpreted as an ordinary skip. Do not use `run --plan` for validation because it proceeds to platform operations after its own preflight.
+检查 `aggregation.json` 和 `design-report.md`，确认其中记录了每个章节和小节的状态、失败原因及报告路径。至少有一个互动通过本地校验时才应存在方案。随后对 `proposed-plan.json` 运行 `validate`；该命令在本地检查快照、聚合摘要、小节状态和来源缺口规则，不访问 Studio。若快照含来源缺口，协调方方案必须标记为 `partial`，覆盖所有小节状态，并为每个受影响小节设置安全的无互动状态；可用状态见 `chapter-workflow.md`。缺失、过期、失败、无效或来源不可用的结果，不能解释为普通跳过。不要用 `run --plan` 代替校验，因为它在自身预检通过后会继续执行平台操作。
 
-If the user requested a platform update, wait until every analysis batch has ended, then pass the validated aggregate plan to the normal `run --plan` entry point. The command repeats local checks before connecting to Studio; perform all Studio reads, writes, readbacks, and publication serially. Replace the recognized post-quiz interactions or append when none exist. Publish a target only after the new interaction contents and final component order are confirmed; do not publish a failed or unconfirmed target. Continue with independent sections and verify each affected component, order, and publication state. Otherwise stop after the plan is verified. See `SKILL.md` step 7 and `collect-mcp.md` for replacement checkpoints and Studio readback details.
+用户要求更新平台时，先等所有分析批次结束，再将通过校验的聚合方案传给标准 `run --plan` 入口。命令连接 Studio 前会重复本地检查；所有 Studio 读取、写入、回读和发布都必须按顺序执行。替换题后已识别的互动；若不存在互动，则追加。只有确认新互动内容和最终组件顺序后才发布目标；失败或未确认的目标不发布。继续处理独立小节，并核验每个受影响组件、顺序和发布状态。用户没有要求更新时，方案通过校验后即停止。替换检查点和 Studio 回读细节见 `SKILL.md` 第 7 步和 `collect-mcp.md`。
 
-In the user-facing summary, report artifact paths, counts by interaction type, discussion counts by chapter, and all blocked, failed, or partial statuses. Do not return course text, prompt contents, the full report/plan, or credentials unless the user asks for those details.
+面向用户汇报时，说明产物路径、各互动类型数量、各章讨论数量，以及所有受阻、失败或部分完成状态。除非用户要求查看详情，不返回课程全文、提示词正文、完整报告／方案或凭据。
