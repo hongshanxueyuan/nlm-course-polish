@@ -18,6 +18,7 @@ If a target has no Gallery, empty or unreadable Gallery text, an unavailable run
 
 `prepare-chapters` reads the captured `analysis-input.json` and matching `preanalysis.json`. It writes `chapter-jobs.json` and a separate `chapters/<chapter-and-input-digest>/chapter-input.json` for each scheduled chapter. Each packet carries:
 
+- the `input_fingerprint` digest, computed from the packet body without that field and repeated in the matching manifest entry;
 - the unchanged course `source_fingerprint`;
 - this chapter's locator, name, order, goal, and short chapter conclusions;
 - the audience type and whether it is a fact, inference, or default;
@@ -30,7 +31,7 @@ Each manifest chapter entry records its status, section coverage, input digest a
 
 ## Chapter result
 
-Each chapter agent writes its own `chapter-report.md` and `chapter-result.json`. The result echoes its owner chapter locator, the unchanged course fingerprint, and the `input_fingerprint` from its own manifest entry. It covers every section locator in its packet exactly once and contains only that chapter's interactions.
+Each chapter agent writes its own `chapter-report.md` and `chapter-result.json`. The result echoes its owner chapter locator, the unchanged course fingerprint, and the packet's `input_fingerprint` unchanged. The coordinator recomputes the digest after excluding the echoed field and confirms it matches both the packet and manifest entry. The result covers every section locator in its packet exactly once and contains only that chapter's interactions.
 
 The JSON shape is:
 
@@ -53,7 +54,7 @@ The JSON shape is:
 
 Section statuses are `designed`, `skipped`, `not_target`, or `failed`. A designed section has exactly one matching interaction ID. A structural target that cannot be generated is `skipped` with a reason. An overview or structural non-target is `not_target`. A failed generation target has `failed` and a reason. No interaction may be assigned outside a generation target or to a different `vertical` locator.
 
-Overall `complete` means every generation target in the packet has one interaction, the chapter has exactly one discussion, and discussion plus debate count is at most two. `partial` requires a reason and preserves any individually valid completed interactions and section statuses. `failed` requires a reason and an empty `interactions` array. A partial result does not claim that skipped or failed targets are complete.
+Overall `complete` means every generation target in the packet has one interaction, the chapter has exactly one discussion, and discussion plus debate count is at most two. `partial` requires a reason and preserves any individually valid completed interactions and section statuses; when a partial result retains interactions, it must still contain exactly one discussion. An empty partial result may have no discussion. `failed` requires a reason and an empty `interactions` array. A partial result does not claim that skipped or failed targets are complete.
 
 ## Aggregation and status
 
@@ -65,7 +66,7 @@ Overall `complete` means every generation target in the packet has one interacti
 - every section status, section locator, interaction ID reference, and target vertical;
 - coursewide interaction ID uniqueness and `_plan` field validation.
 
-Aggregation outcomes keep normal skips distinct from `source_unavailable`, `unclassified`, `missing`, `stale`, `wrong_owner`, `failed`, `invalid`, and `duplicate_interaction_id`. A missing or stale result cannot be treated as no demand. Valid interactions from complete or partial results remain eligible for the partial plan. Interactions from failed, stale, wrongly owned, invalid, or duplicate-ID chapter outputs are excluded; the other confirmed chapters continue to aggregate.
+Aggregation outcomes keep normal skips distinct from `source_unavailable`, `unclassified`, `missing`, `stale`, `wrong_owner`, `failed`, `invalid`, and `duplicate_interaction_id`. A missing or stale result cannot be treated as no demand. A duplicate ID marks and removes only the sections that use it. Other sections from an affected chapter remain eligible when the chapter still has exactly one confirmed discussion. If removing the duplicate makes that quota impossible, the remaining designed sections are marked `invalid_plan` and withheld. Interactions from failed, stale, wrongly owned, or otherwise invalid chapter outputs are excluded; independent confirmed results continue to aggregate.
 
 `aggregation.json` names the coordinator as artifact owner, preserves the course fingerprint, and records every chapter and section status with its locator. `design-report.md` combines the course diagnostic, chapter reports, statuses, and reasons. The aggregator maps an explicit valid preanalysis `importance` to the legacy plan enum; when absent it maps `body → 普通`, `overview → 概述`, and `unknown → 其他`, while preserving the new `kind` field.
 

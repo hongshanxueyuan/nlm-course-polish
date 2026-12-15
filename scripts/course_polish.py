@@ -458,12 +458,8 @@ _AGGREGATE_SECTION_STATUSES = {
     "gallery_missing", "gallery_caption_empty_or_unreadable", "excluded_special_chapter",
     "result_unavailable", "invalid_plan", "duplicate_interaction_id",
 }
+# These unresolved states require a partial plan and are safe no-interaction states for source gaps.
 _PARTIAL_SECTION_STATUSES = {
-    "skipped", "failed", "classification_unavailable", "ambiguous_enabling_unit",
-    "ambiguous_training_unit", "gallery_missing", "gallery_caption_empty_or_unreadable",
-    "result_unavailable", "invalid_plan", "duplicate_interaction_id",
-}
-_SOURCE_GAP_SECTION_STATUSES = {
     "skipped", "failed", "classification_unavailable", "ambiguous_enabling_unit",
     "ambiguous_training_unit", "gallery_missing", "gallery_caption_empty_or_unreadable",
     "result_unavailable", "invalid_plan", "duplicate_interaction_id",
@@ -536,7 +532,7 @@ def _validate_plan_source_gaps(analysis: dict[str, Any], plan: Any,
         status = section_statuses.get(section, {}).get("status") if isinstance(section, str) else None
         if status in normal_non_targets:
             continue
-        if status not in _SOURCE_GAP_SECTION_STATUSES:
+        if status not in _PARTIAL_SECTION_STATUSES:
             raise WorkflowError("source_mismatch", "实时教学来源缺口未由对应小节的安全跳过或失败状态说明。")
         if section_statuses[section].get("interaction_ids"):
             raise WorkflowError("source_mismatch", "实时教学来源缺口对应的小节仍含可执行互动。")
@@ -945,10 +941,38 @@ def _post_quiz_target(index: dict[str, Any], section_id: str) -> dict[str, Any]:
 
 
 def _post_quiz_target_records(operation: dict[str, Any]) -> list[dict[str, Any]]:
-    targets = operation.get("targets")
-    if isinstance(targets, list):
-        return [target for target in targets if isinstance(target, dict)
-                and isinstance(target.get("locator"), str)]
+    if operation.get("version") == 2 or "targets" in operation:
+        targets = operation.get("targets")
+        vertical = operation.get("vertical")
+        if operation.get("version") != 2 or not isinstance(targets, list):
+            raise WorkflowError("invalid_checkpoint", "新版题后互动检查点的目标列表无效。")
+        if not isinstance(vertical, str) or not vertical:
+            raise WorkflowError("invalid_checkpoint", "新版题后互动检查点缺少在线训战定位。")
+        target_ids = []
+        for target in targets:
+            if not isinstance(target, dict):
+                raise WorkflowError("invalid_checkpoint", "新版题后互动检查点包含无效目标。")
+            locator = target.get("locator")
+            category = target.get("category")
+            target_node = target.get("target_node")
+            target_inventory = target.get("target_inventory")
+            if (not isinstance(locator, str) or not locator
+                    or not isinstance(category, str) or category not in POST_QUIZ_INTERACTIONS
+                    or not isinstance(target_node, dict) or target_node.get("id") != locator
+                    or target_node.get("category") != category or target_node.get("parent") != vertical
+                    or not isinstance(target_inventory, dict) or target_inventory.get("id") != locator
+                    or target_inventory.get("category") != category
+                    or target_inventory.get("parent") != vertical
+                    or not isinstance(target_inventory.get("saved"), dict)
+                    or target_inventory["saved"].get("unconfirmed")
+                    or not isinstance(target.get("status"), str)
+                    or target.get("status") not in {"pending", "deleting", "deleted"}):
+                raise WorkflowError("invalid_checkpoint", "新版题后互动检查点的目标记录不完整或不一致。")
+            target_ids.append(locator)
+        if len(target_ids) != len(set(target_ids)):
+            raise WorkflowError("invalid_checkpoint", "新版题后互动检查点包含重复目标。")
+        return targets
+
     target = operation.get("target")
     if not isinstance(target, str):
         return []

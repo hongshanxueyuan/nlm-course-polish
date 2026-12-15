@@ -469,3 +469,44 @@ def test_legacy_single_discussion_checkpoint_expands_safely_to_all_old_interacti
     assert resumed["components"][0]["replaced_interactions"] == [
         EARLIER_POST_QUIZ_DISCUSSION, EXISTING_POLL, POST_QUIZ_DISCUSSION,
     ]
+
+
+def test_malformed_v2_checkpoint_stops_before_studio_deletion_or_publication(tmp_path):
+    studio = PostQuizStudio()
+    original_tree = copy.deepcopy(studio.tree)
+    original_blocks = copy.deepcopy(studio.blocks)
+    kwargs = dict(mcp=FakeMCP(), studio=studio, analyze=post_quiz_discussion_plan, work_root=tmp_path)
+    first = run_course(URL, **kwargs)
+    assert first["status"] == "complete"
+
+    work_dir = Path(first["work_dir"])
+    actions_path = work_dir / "actions.json"
+    actions = json.loads(actions_path.read_text(encoding="utf-8"))
+    key = "__post_quiz__:" + TRAINING
+    operation = actions[key]
+    operation["status"] = "ready"
+    for target in operation["targets"]:
+        target["status"] = "pending"
+    operation["targets"].append("malformed-target-record")
+    plan = json.loads((work_dir / "plan.json").read_text(encoding="utf-8"))["analysis"]
+    for item in plan["interactions"]:
+        actions.pop(item["id"], None)
+    actions_path.write_text(json.dumps(actions, ensure_ascii=False), encoding="utf-8")
+
+    studio.tree = original_tree
+    studio.blocks = original_blocks
+    studio.published = {}
+    studio.deleted = []
+    studio.deleted_categories = []
+    created_before = list(studio.created)
+
+    resumed = run_course(URL, **kwargs)
+
+    assert resumed["status"] == "failed"
+    assert resumed["error"] == "invalid_checkpoint"
+    assert studio.deleted == []
+    assert studio.published == {}
+    assert studio.created == created_before
+    assert [child["id"] for child in studio.find(TRAINING)["child_info"]["children"]][-3:] == [
+        EARLIER_POST_QUIZ_DISCUSSION, EXISTING_POLL, POST_QUIZ_DISCUSSION,
+    ]

@@ -6,7 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .course_polish import WorkflowError, _atomic_json, _gallery_caption_fingerprint, _plan
+from .course_polish import (INTERACTION_DEFINITIONS, WorkflowError, _atomic_json,
+                            _gallery_caption_fingerprint, _plan)
 
 
 SPECIAL_CHAPTER_NAMES = {
@@ -169,9 +170,8 @@ def _gallery_captions(unit_id: str | None, runtime_verticals: dict[str, dict[str
     return captions, "available"
 
 
-def _section_input(snapshot: dict[str, Any], studio: dict[str, Any], runtime_verticals: dict[str, dict[str, Any]],
-                   section: dict[str, Any], classification: dict[str, Any], order: int,
-                   *, include_captions: bool) -> dict[str, Any]:
+def _section_input(studio: dict[str, Any], runtime_verticals: dict[str, dict[str, Any]],
+                   section: dict[str, Any], classification: dict[str, Any], order: int) -> dict[str, Any]:
     section_id = section["id"]
     units = _ordered_children(studio, section_id, "vertical")
     enabling = [unit for unit in units if unit["name"].strip() == "赋能内容"]
@@ -199,7 +199,7 @@ def _section_input(snapshot: dict[str, Any], studio: dict[str, Any], runtime_ver
         return record
     if not structural_target:
         record["status"] = "no_structural_pair"
-        if include_captions and classification["kind"] == "body" and len(enabling) == 1:
+        if classification["kind"] == "body" and len(enabling) == 1:
             captions, caption_status = _gallery_captions(enabling[0]["id"], runtime_verticals)
             record["captions"] = captions if caption_status == "available" else []
             record["caption_status"] = caption_status
@@ -222,9 +222,87 @@ def _section_input(snapshot: dict[str, Any], studio: dict[str, Any], runtime_ver
         record["status"] = caption_status
         return record
     record.update({"status": "ready", "generation_target": True})
-    if include_captions:
-        record["captions"] = captions
+    record["captions"] = captions
     return record
+
+
+def _section_summary(section: dict[str, Any]) -> dict[str, Any]:
+    keys = ("section", "name", "order", "kind", "structural_target", "generation_target", "status", "caption_status")
+    return {key: section[key] for key in keys}
+
+
+def _chapter_packet_fingerprint(packet: dict[str, Any]) -> str:
+    body = {key: value for key, value in packet.items() if key != "input_fingerprint"}
+    return _digest(body)
+
+
+def _build_chapter_entry(snapshot: dict[str, Any], course_analysis: dict[str, Any],
+                         chapter: dict[str, Any], chapter_order: int,
+                         runtime_verticals: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    studio = snapshot["studio"]
+    chapter_id = chapter["id"]
+    classification_by_section = {item["section"]: item for item in course_analysis["sections"]}
+    section_records = [
+        _section_input(studio, runtime_verticals, section,
+                       classification_by_section[section["id"]], section_order)
+        for section_order, section in enumerate(_ordered_children(studio, chapter_id, "sequential"))
+    ]
+    if _is_special_chapter(chapter["name"]):
+        status = "excluded_special_chapter"
+        for section in section_records:
+            section["generation_target"] = False
+            section["status"] = "excluded_special_chapter"
+            section["captions"] = []
+    elif any(section["generation_target"] for section in section_records):
+        status = "scheduled"
+    elif any(section["structural_target"] and section["status"] == "classification_unavailable"
+             for section in section_records):
+        status = "unclassified_target"
+    elif any(section["structural_target"] and section["kind"] != "overview" for section in section_records):
+        status = "target_source_unavailable"
+    elif any(section["structural_target"] for section in section_records):
+        status = "no_generation_target"
+    else:
+        status = "no_structural_target"
+
+    entry: dict[str, Any] = {
+        "chapter": chapter_id,
+        "name": chapter["name"],
+        "order": chapter_order,
+        "status": status,
+        "sections": [_section_summary(section) for section in section_records],
+    }
+    if status != "scheduled":
+        return entry, None
+
+    chapter_context = next(item for item in course_analysis["chapters"] if item["chapter"] == chapter_id)
+    packet_body = {
+        "schema_version": 1,
+        "source_fingerprint": snapshot["source_fingerprint"],
+        "audience": {
+            "type": course_analysis["audience"]["type"],
+            "evidence_kind": course_analysis["audience"]["evidence_kind"],
+        },
+        "chapter": {
+            "locator": chapter_id,
+            "name": chapter["name"],
+            "order": chapter_order,
+            "goal": chapter_context["goal"],
+            "conclusions": chapter_context.get("conclusions", []),
+        },
+        "sections": section_records,
+    }
+    input_fingerprint = _chapter_packet_fingerprint(packet_body)
+    chapter_input = {**packet_body, "input_fingerprint": input_fingerprint}
+    directory_name = f"{_safe_component(chapter_id)}-{input_fingerprint[:12]}"
+    chapter_dir = Path("chapters") / directory_name
+    entry.update({
+        "input_file": (chapter_dir / "chapter-input.json").as_posix(),
+        "input_fingerprint": input_fingerprint,
+        "result_file": (chapter_dir / "chapter-result.json").as_posix(),
+        "report_file": (chapter_dir / "chapter-report.md").as_posix(),
+    })
+    return entry, chapter_input
 
 
 def prepare_chapter_inputs(work_dir: Path) -> dict[str, Any]:
@@ -234,8 +312,6 @@ def prepare_chapter_inputs(work_dir: Path) -> dict[str, Any]:
     studio, runtime = _validate_snapshot(snapshot)
     preanalysis = _read_json(work_dir / "preanalysis.json", "invalid_preanalysis", "整课预分析文件不可读取。")
     course_analysis = _validate_preanalysis(snapshot, preanalysis, studio)
-    context_by_chapter = {item["chapter"]: item for item in course_analysis["chapters"]}
-    classification_by_section = {item["section"]: item for item in course_analysis["sections"]}
     runtime_verticals = _runtime_verticals(runtime)
 
     roots = [node for node in studio.values() if node.get("category") == "course" and node.get("parent") is None]
@@ -245,74 +321,12 @@ def prepare_chapter_inputs(work_dir: Path) -> dict[str, Any]:
     manifest_chapters = []
     job_ids = []
     for chapter_order, chapter in enumerate(chapters):
-        chapter_id = chapter["id"]
-        section_nodes = _ordered_children(studio, chapter_id, "sequential")
-        section_records = []
-        for section_order, section in enumerate(section_nodes):
-            classification = classification_by_section[section["id"]]
-            section_records.append(
-                _section_input(snapshot, studio, runtime_verticals, section, classification, section_order,
-                               include_captions=True)
-            )
-        special = _is_special_chapter(chapter["name"])
-        if special:
-            status = "excluded_special_chapter"
-            for section in section_records:
-                section["generation_target"] = False
-                section["status"] = "excluded_special_chapter"
-                section["captions"] = []
-        elif any(section["generation_target"] for section in section_records):
-            status = "scheduled"
-        elif any(section["structural_target"] and section["status"] == "classification_unavailable"
-                 for section in section_records):
-            status = "unclassified_target"
-        elif any(section["structural_target"] and section["kind"] != "overview" for section in section_records):
-            status = "target_source_unavailable"
-        elif any(section["structural_target"] for section in section_records):
-            status = "no_generation_target"
-        else:
-            status = "no_structural_target"
-
-        entry: dict[str, Any] = {
-            "chapter": chapter_id,
-            "name": chapter["name"],
-            "order": chapter_order,
-            "status": status,
-            "sections": [
-                {key: section[key] for key in ("section", "name", "order", "kind", "structural_target",
-                                               "generation_target", "status", "caption_status")}
-                for section in section_records
-            ],
-        }
-        if status == "scheduled":
-            chapter_context = context_by_chapter[chapter_id]
-            chapter_input = {
-                "schema_version": 1,
-                "source_fingerprint": snapshot["source_fingerprint"],
-                "audience": {
-                    "type": course_analysis["audience"]["type"],
-                    "evidence_kind": course_analysis["audience"]["evidence_kind"],
-                },
-                "chapter": {
-                    "locator": chapter_id,
-                    "name": chapter["name"],
-                    "order": chapter_order,
-                    "goal": chapter_context["goal"],
-                    "conclusions": chapter_context.get("conclusions", []),
-                },
-                "sections": section_records,
-            }
-            input_fingerprint = _digest(chapter_input)
-            directory_name = f"{_safe_component(chapter_id)}-{input_fingerprint[:12]}"
-            chapter_dir = Path("chapters") / directory_name
-            entry.update({
-                "input_file": (chapter_dir / "chapter-input.json").as_posix(),
-                "input_fingerprint": input_fingerprint,
-                "result_file": (chapter_dir / "chapter-result.json").as_posix(),
-                "report_file": (chapter_dir / "chapter-report.md").as_posix(),
-            })
+        entry, chapter_input = _build_chapter_entry(
+            snapshot, course_analysis, chapter, chapter_order, runtime_verticals,
+        )
+        if chapter_input is not None:
             _atomic_json(work_dir / entry["input_file"], chapter_input)
-            job_ids.append(chapter_id)
+            job_ids.append(chapter["id"])
         manifest_chapters.append(entry)
 
     batches = [job_ids[index:index + 3] for index in range(0, len(job_ids), 3)]
@@ -350,80 +364,6 @@ def _safe_artifact_path(work_dir: Path, value: Any) -> Path:
     return path
 
 
-def _section_summary(section: dict[str, Any]) -> dict[str, Any]:
-    keys = ("section", "name", "order", "kind", "structural_target", "generation_target", "status", "caption_status")
-    return {key: section[key] for key in keys}
-
-
-def _expected_chapter_entry(snapshot: dict[str, Any], course_analysis: dict[str, Any],
-                            chapter: dict[str, Any], chapter_order: int,
-                            runtime_verticals: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    studio = snapshot["studio"]
-    chapter_id = chapter["id"]
-    section_nodes = _ordered_children(studio, chapter_id, "sequential")
-    classification_by_section = {item["section"]: item for item in course_analysis["sections"]}
-    section_records = [
-        _section_input(snapshot, studio, runtime_verticals, section, classification_by_section[section["id"]],
-                       section_order, include_captions=True)
-        for section_order, section in enumerate(section_nodes)
-    ]
-    special = _is_special_chapter(chapter["name"])
-    if special:
-        status = "excluded_special_chapter"
-        for section in section_records:
-            section["generation_target"] = False
-            section["status"] = "excluded_special_chapter"
-            section["captions"] = []
-    elif any(section["generation_target"] for section in section_records):
-        status = "scheduled"
-    elif any(section["structural_target"] and section["status"] == "classification_unavailable"
-             for section in section_records):
-        status = "unclassified_target"
-    elif any(section["structural_target"] and section["kind"] != "overview" for section in section_records):
-        status = "target_source_unavailable"
-    elif any(section["structural_target"] for section in section_records):
-        status = "no_generation_target"
-    else:
-        status = "no_structural_target"
-    entry: dict[str, Any] = {
-        "chapter": chapter_id,
-        "name": chapter["name"],
-        "order": chapter_order,
-        "status": status,
-        "sections": [_section_summary(section) for section in section_records],
-    }
-    if status != "scheduled":
-        return entry, None
-
-    chapter_context = next(item for item in course_analysis["chapters"] if item["chapter"] == chapter_id)
-    chapter_input = {
-        "schema_version": 1,
-        "source_fingerprint": snapshot["source_fingerprint"],
-        "audience": {
-            "type": course_analysis["audience"]["type"],
-            "evidence_kind": course_analysis["audience"]["evidence_kind"],
-        },
-        "chapter": {
-            "locator": chapter_id,
-            "name": chapter["name"],
-            "order": chapter_order,
-            "goal": chapter_context["goal"],
-            "conclusions": chapter_context.get("conclusions", []),
-        },
-        "sections": section_records,
-    }
-    input_fingerprint = _digest(chapter_input)
-    directory_name = f"{_safe_component(chapter_id)}-{input_fingerprint[:12]}"
-    chapter_dir = Path("chapters") / directory_name
-    entry.update({
-        "input_file": (chapter_dir / "chapter-input.json").as_posix(),
-        "input_fingerprint": input_fingerprint,
-        "result_file": (chapter_dir / "chapter-result.json").as_posix(),
-        "report_file": (chapter_dir / "chapter-report.md").as_posix(),
-    })
-    return entry, chapter_input
-
-
 def _validate_manifest(snapshot: dict[str, Any], course_analysis: dict[str, Any],
                        manifest: Any, work_dir: Path) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     if (not isinstance(manifest, dict) or manifest.get("schema_version") != 1
@@ -446,7 +386,7 @@ def _validate_manifest(snapshot: dict[str, Any], course_analysis: dict[str, Any]
     result_paths = set()
     report_paths = set()
     for order, chapter in enumerate(chapters):
-        expected_entry, chapter_input = _expected_chapter_entry(
+        expected_entry, chapter_input = _build_chapter_entry(
             snapshot, course_analysis, chapter, order, runtime_verticals,
         )
         entry = entries[order]
@@ -462,8 +402,10 @@ def _validate_manifest(snapshot: dict[str, Any], course_analysis: dict[str, Any]
             for key in ("input_file", "result_file", "report_file"):
                 if entry.get(key) != expected_entry[key]:
                     _fail("invalid_aggregation", "章节产物路径与章节归属不一致。")
-            input_fingerprint = _digest(chapter_input)
-            if entry.get("input_fingerprint") != input_fingerprint:
+            input_fingerprint = _chapter_packet_fingerprint(chapter_input)
+            if (chapter_input.get("input_fingerprint") != input_fingerprint
+                    or expected_entry.get("input_fingerprint") != input_fingerprint
+                    or entry.get("input_fingerprint") != input_fingerprint):
                 _fail("invalid_aggregation", "章节输入指纹与当前来源不一致。")
             input_path = _safe_artifact_path(work_dir, entry["input_file"])
             result_path = _safe_artifact_path(work_dir, entry["result_file"])
@@ -474,7 +416,10 @@ def _validate_manifest(snapshot: dict[str, Any], course_analysis: dict[str, Any]
             result_paths.add(result_path)
             report_paths.add(report_path)
             saved_input = _read_json(input_path, "invalid_aggregation", "章节专属输入文件不可读取。")
-            if saved_input != chapter_input:
+            if (not isinstance(saved_input, dict)
+                    or saved_input.get("input_fingerprint") != _chapter_packet_fingerprint(saved_input)
+                    or saved_input.get("input_fingerprint") != input_fingerprint
+                    or saved_input != chapter_input):
                 _fail("invalid_aggregation", "章节输入已变化，不能汇总过期或混入其他章节的内容。")
             scheduled_ids.append(chapter["id"])
         expected.append((expected_entry, chapter_input))
@@ -541,13 +486,14 @@ def _chapter_section_states(result: dict[str, Any], chapter_input: dict[str, Any
     for item in interactions:
         item_id = item["id"]
         section_id = item.get("section")
+        kind = item.get("type")
         section = section_by_id.get(section_id)
         if (section is None or not section["generation_target"]
                 or item.get("vertical") != section.get("training_unit")
-                or item.get("type") not in {"survey", "voting", "discussion", "word_cloud", "debate"}
+                or not isinstance(kind, str) or kind not in INTERACTION_DEFINITIONS
                 or item_id.startswith("__post_quiz__:")):
             return {}, {}, "interaction_owner_or_target_mismatch"
-        if item.get("type") == "discussion" and not str(item.get("title", "")).startswith("【讨论广场】"):
+        if kind == "discussion" and not str(item.get("title", "")).startswith("【讨论广场】"):
             return {}, {}, "discussion_title_must_use_current_label"
         per_section_count[section_id] = per_section_count.get(section_id, 0) + 1
         if per_section_count[section_id] > 1:
@@ -571,7 +517,7 @@ def _chapter_section_states(result: dict[str, Any], chapter_input: dict[str, Any
     elif result_status == "partial":
         if not isinstance(result.get("reason"), str) or not result["reason"].strip():
             return {}, {}, "partial_chapter_requires_reason"
-        if discussion_count > 1 or high_input_count > 2:
+        if (interactions and discussion_count != 1) or high_input_count > 2:
             return {}, {}, "partial_chapter_failed_quantity_check"
     elif interactions:
         return {}, {}, "failed_chapter_must_not_return_executable_interactions"
@@ -748,15 +694,17 @@ def aggregate_chapter_results(work_dir: Path) -> dict[str, Any]:
             "report_text": result_text,
         })
 
-    seen_ids: dict[str, list[int]] = {}
-    for chapter_order, _, item_id, _ in collected:
-        seen_ids.setdefault(item_id, []).append(chapter_order)
+    seen_ids: dict[str, list[tuple[int, int]]] = {}
+    for chapter_order, section_order, item_id, _ in collected:
+        seen_ids.setdefault(item_id, []).append((chapter_order, section_order))
     duplicates = {item_id for item_id, owners in seen_ids.items() if len(owners) > 1}
     if duplicates:
         incomplete = True
-        duplicate_orders = set()
-        for item_id in duplicates:
-            duplicate_orders.update(seen_ids[item_id])
+        duplicate_orders = {
+            chapter_order
+            for item_id in duplicates
+            for chapter_order, _ in seen_ids[item_id]
+        }
         for outcome in outcomes:
             if outcome["order"] in duplicate_orders:
                 outcome["status"] = "duplicate_interaction_id"
@@ -765,7 +713,28 @@ def aggregate_chapter_results(work_dir: Path) -> dict[str, Any]:
                     if any(item_id in duplicates for item_id in section.get("interaction_ids", [])):
                         section["status"] = "duplicate_interaction_id"
                         section["reason"] = "course_interaction_id_not_unique"
-        collected = [item for item in collected if item[0] not in duplicate_orders]
+                        section["interaction_ids"] = []
+
+        quota_blocked_orders = set()
+        for chapter_order in duplicate_orders:
+            retained = [item for item in collected
+                        if item[0] == chapter_order and item[2] not in duplicates]
+            discussion_count = sum(item[3].get("type") == "discussion" for item in retained)
+            if retained and discussion_count != 1:
+                quota_blocked_orders.add(chapter_order)
+                outcome = next(outcome for outcome in outcomes if outcome["order"] == chapter_order)
+                outcome["reason"] = (
+                    "course_interaction_id_not_unique; "
+                    "chapter_discussion_not_confirmed_after_duplicate_interaction_id"
+                )
+                for section in outcome["sections"]:
+                    if section.get("status") == "designed":
+                        section["status"] = "invalid_plan"
+                        section["reason"] = "chapter_discussion_not_confirmed_after_duplicate_interaction_id"
+                        section["interaction_ids"] = []
+
+        collected = [item for item in collected
+                     if item[2] not in duplicates and item[0] not in quota_blocked_orders]
 
     ordered_interactions = [item for _, _, _, item in sorted(collected, key=lambda value: (value[0], value[1]))]
     statuses = []

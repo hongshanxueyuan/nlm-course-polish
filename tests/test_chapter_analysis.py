@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -111,6 +112,12 @@ def test_prepare_chapter_inputs_uses_structure_and_gallery_captions_without_writ
 
     job = manifest["chapters"][0]
     chapter_input = json.loads((work_dir / job["input_file"]).read_text(encoding="utf-8"))
+    packet_fingerprint = chapter_input["input_fingerprint"]
+    packet_body = {key: value for key, value in chapter_input.items() if key != "input_fingerprint"}
+    expected_fingerprint = hashlib.sha256(
+        json.dumps(packet_body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert packet_fingerprint == job["input_fingerprint"] == expected_fingerprint
     target = next(section for section in chapter_input["sections"] if section["section"] == SECTION)
     assert target["structural_target"] is True
     assert target["generation_target"] is True
@@ -119,6 +126,10 @@ def test_prepare_chapter_inputs_uses_structure_and_gallery_captions_without_writ
     assert "HTML MUST NOT LEAK" not in json.dumps(chapter_input, ensure_ascii=False)
     assert "SUMMARY MUST NOT LEAK" not in json.dumps(chapter_input, ensure_ascii=False)
     assert len(manifest["batches"]) == 1 and len(manifest["batches"][0]) == 1
+    result = _save_chapter_result(work_dir, manifest, job)
+    assert result["input_fingerprint"] == chapter_input["input_fingerprint"]
+    summary = aggregate_chapter_results(work_dir)
+    assert summary["chapters"][0]["status"] == "complete"
     assert not studio.created and not studio.deleted and not studio.published
 
 
@@ -365,26 +376,35 @@ def test_chapter_job_batches_cap_parallel_work_and_isolate_each_packet(tmp_path)
 
 
 def _save_chapter_result(work_dir, manifest, job, *, source_fingerprint=None,
-                         result_status="complete", reason=None):
+                         result_status="complete", reason=None, interactions_by_section=None):
     chapter_input = json.loads((work_dir / job["input_file"]).read_text(encoding="utf-8"))
-    target = next(section for section in chapter_input["sections"] if section["generation_target"])
-    interaction = {
-        "id": f"{job['chapter'].rsplit('block@', 1)[-1]}-discussion",
-        "section": target["section"],
-        "vertical": target["training_unit"],
-        "type": "discussion",
-        "title": "【讨论广场】一个工作场景",
-        "question": "本节介绍了证据核对方法。说说你会如何应用，并回应一位同学。",
-        "basis": "The Gallery caption explains evidence checks.",
-    }
+    if interactions_by_section is None:
+        target = next(section for section in chapter_input["sections"] if section["generation_target"])
+        interaction = {
+            "id": f"{job['chapter'].rsplit('block@', 1)[-1]}-discussion",
+            "section": target["section"],
+            "vertical": target["training_unit"],
+            "type": "discussion",
+            "title": "【讨论广场】一个工作场景",
+            "question": "本节介绍了证据核对方法。说说你会如何应用，并回应一位同学。",
+            "basis": "The Gallery caption explains evidence checks.",
+        }
+        interactions_by_section = {target["section"]: [interaction]}
     sections = []
+    interactions = []
     for section in chapter_input["sections"]:
         if section["generation_target"] and result_status == "failed":
             sections.append({"section": section["section"], "status": "failed",
                              "interaction_ids": [], "reason": reason or "Chapter analysis failed."})
         elif section["generation_target"]:
-            sections.append({"section": section["section"], "status": "designed",
-                             "interaction_ids": [interaction["id"]]})
+            section_interactions = interactions_by_section.get(section["section"], [])
+            if len(section_interactions) == 1:
+                sections.append({"section": section["section"], "status": "designed",
+                                 "interaction_ids": [section_interactions[0]["id"]]})
+                interactions.extend(section_interactions)
+            else:
+                sections.append({"section": section["section"], "status": "failed",
+                                 "interaction_ids": [], "reason": "Chapter target was not designed."})
         elif section["structural_target"]:
             sections.append({"section": section["section"], "status": "skipped",
                              "interaction_ids": [], "reason": section["status"]})
@@ -397,7 +417,7 @@ def _save_chapter_result(work_dir, manifest, job, *, source_fingerprint=None,
         "input_fingerprint": job["input_fingerprint"],
         "status": result_status,
         "sections": sections,
-        "interactions": [] if result_status == "failed" else [interaction],
+        "interactions": [] if result_status == "failed" else interactions,
     }
     if reason:
         result["reason"] = reason
@@ -535,6 +555,41 @@ def test_aggregate_keeps_valid_interactions_from_a_partial_chapter_result(tmp_pa
     assert len(plan["interactions"]) == 2
 
 
+def test_partial_chapter_with_interactions_requires_one_discussion(tmp_path):
+    specs = [{"name": "Chapter 0", "sections": [
+        {"name": "Lesson 0", "kind": "body", "teaching": True, "training": True,
+         "gallery": ["CAPTION FOR CHAPTER 0"]},
+    ]}]
+    snapshot, preanalysis = _make_snapshot(specs)
+    work_dir = Path(tmp_path)
+    work_dir.mkdir(exist_ok=True)
+    (work_dir / "analysis-input.json").write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    (work_dir / "preanalysis.json").write_text(json.dumps(preanalysis, ensure_ascii=False), encoding="utf-8")
+    (work_dir / "course-diagnostic.md").write_text("Course diagnostic", encoding="utf-8")
+    prepare_chapter_inputs(work_dir)
+    manifest = json.loads((work_dir / "chapter-jobs.json").read_text(encoding="utf-8"))
+    job = next(chapter for chapter in manifest["chapters"] if chapter["status"] == "scheduled")
+    result = _save_chapter_result(work_dir, manifest, job, result_status="partial",
+                                  reason="One target needs follow-up.")
+    result["interactions"][0].update({
+        "type": "voting",
+        "title": "【投一投】下一步选择",
+        "question": "根据本节方法，你会先检查哪项？",
+        "answers": ["核对来源：先确认材料出处", "检查假设：先找出待验证判断"],
+        "min_selections": 1,
+        "max_selections": 1,
+    })
+    (work_dir / job["result_file"]).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+
+    summary = aggregate_chapter_results(work_dir)
+
+    assert summary["status"] == "partial"
+    assert summary["chapters"][0]["status"] == "invalid"
+    assert summary["chapters"][0]["reason"] == "partial_chapter_failed_quantity_check"
+    assert summary["plan_file"] is None
+    assert not (work_dir / "proposed-plan.json").exists()
+
+
 def test_aggregate_distinguishes_duplicate_failed_and_valid_chapter_results(tmp_path):
     specs = [
         {"name": f"Chapter {number}", "sections": [
@@ -577,6 +632,145 @@ def test_aggregate_distinguishes_duplicate_failed_and_valid_chapter_results(tmp_
     )["sections"][0]["section"]
     assert summary["chapters"][3]["sections"][0]["status"] == "failed"
     assert summary["chapters"][4]["sections"][0]["status"] == "result_unavailable"
+
+
+def _discussion(target, interaction_id):
+    return {
+        "id": interaction_id,
+        "section": target["section"],
+        "vertical": target["training_unit"],
+        "type": "discussion",
+        "title": "【讨论广场】一个工作场景",
+        "question": "本节介绍了证据核对方法。说说你会如何应用，并回应一位同学。",
+        "basis": "The Gallery caption explains evidence checks.",
+    }
+
+
+def _voting(target, interaction_id):
+    return {
+        "id": interaction_id,
+        "section": target["section"],
+        "vertical": target["training_unit"],
+        "type": "voting",
+        "title": "【投一投】下一步选择",
+        "question": "根据本节方法，你会先检查哪项？",
+        "answers": ["核对来源：先确认材料出处", "检查假设：先找出待验证判断"],
+        "min_selections": 1,
+        "max_selections": 1,
+        "basis": "The Gallery caption explains evidence checks.",
+    }
+
+
+def test_aggregate_preserves_non_duplicate_sections_when_chapter_id_is_duplicated(tmp_path):
+    specs = [
+        {"name": "Chapter 0", "sections": [
+            {"name": "Lesson 0", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 0 LESSON 0"]},
+            {"name": "Lesson 1", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 0 LESSON 1"]},
+        ]},
+        {"name": "Chapter 1", "sections": [
+            {"name": "Lesson 2", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 1"]},
+        ]},
+        {"name": "Chapter 2", "sections": [
+            {"name": "Lesson 3", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 2"]},
+        ]},
+    ]
+    snapshot, preanalysis = _make_snapshot(specs)
+    work_dir = Path(tmp_path)
+    work_dir.mkdir(exist_ok=True)
+    (work_dir / "analysis-input.json").write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    (work_dir / "preanalysis.json").write_text(json.dumps(preanalysis, ensure_ascii=False), encoding="utf-8")
+    (work_dir / "course-diagnostic.md").write_text("Course diagnostic", encoding="utf-8")
+    prepare_chapter_inputs(work_dir)
+    manifest = json.loads((work_dir / "chapter-jobs.json").read_text(encoding="utf-8"))
+    jobs = [chapter for chapter in manifest["chapters"] if chapter["status"] == "scheduled"]
+    inputs = [json.loads((work_dir / job["input_file"]).read_text(encoding="utf-8")) for job in jobs]
+    first_targets = [section for section in inputs[0]["sections"] if section["generation_target"]]
+    second_target = next(section for section in inputs[1]["sections"] if section["generation_target"])
+    third_target = next(section for section in inputs[2]["sections"] if section["generation_target"])
+    shared_id = "cross-chapter-duplicate"
+    _save_chapter_result(work_dir, manifest, jobs[0], interactions_by_section={
+        first_targets[0]["section"]: [_voting(first_targets[0], shared_id)],
+        first_targets[1]["section"]: [_discussion(first_targets[1], "chapter-0-discussion")],
+    })
+    _save_chapter_result(work_dir, manifest, jobs[1], interactions_by_section={
+        second_target["section"]: [_discussion(second_target, shared_id)],
+    })
+    _save_chapter_result(work_dir, manifest, jobs[2], interactions_by_section={
+        third_target["section"]: [_discussion(third_target, "chapter-2-discussion")],
+    })
+
+    summary = aggregate_chapter_results(work_dir)
+
+    assert summary["status"] == "partial"
+    assert summary["chapters"][0]["status"] == "duplicate_interaction_id"
+    assert summary["chapters"][0]["sections"][0]["status"] == "duplicate_interaction_id"
+    assert summary["chapters"][0]["sections"][0]["interaction_ids"] == []
+    assert summary["chapters"][0]["sections"][1]["status"] == "designed"
+    assert summary["chapters"][1]["sections"][0]["status"] == "duplicate_interaction_id"
+    plan = json.loads((work_dir / summary["plan_file"]).read_text(encoding="utf-8"))
+    assert [item["id"] for item in plan["interactions"]] == [
+        "chapter-0-discussion", "chapter-2-discussion",
+    ]
+
+
+def test_duplicate_discussion_drops_other_sections_when_quota_cannot_be_confirmed(tmp_path):
+    specs = [
+        {"name": "Chapter 0", "sections": [
+            {"name": "Lesson 0", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 0 LESSON 0"]},
+            {"name": "Lesson 1", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 0 LESSON 1"]},
+        ]},
+        {"name": "Chapter 1", "sections": [
+            {"name": "Lesson 2", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 1"]},
+        ]},
+        {"name": "Chapter 2", "sections": [
+            {"name": "Lesson 3", "kind": "body", "teaching": True, "training": True,
+             "gallery": ["CAPTION FOR CHAPTER 2"]},
+        ]},
+    ]
+    snapshot, preanalysis = _make_snapshot(specs)
+    work_dir = Path(tmp_path)
+    work_dir.mkdir(exist_ok=True)
+    (work_dir / "analysis-input.json").write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    (work_dir / "preanalysis.json").write_text(json.dumps(preanalysis, ensure_ascii=False), encoding="utf-8")
+    (work_dir / "course-diagnostic.md").write_text("Course diagnostic", encoding="utf-8")
+    prepare_chapter_inputs(work_dir)
+    manifest = json.loads((work_dir / "chapter-jobs.json").read_text(encoding="utf-8"))
+    jobs = [chapter for chapter in manifest["chapters"] if chapter["status"] == "scheduled"]
+    inputs = [json.loads((work_dir / job["input_file"]).read_text(encoding="utf-8")) for job in jobs]
+    first_targets = [section for section in inputs[0]["sections"] if section["generation_target"]]
+    second_target = next(section for section in inputs[1]["sections"] if section["generation_target"])
+    third_target = next(section for section in inputs[2]["sections"] if section["generation_target"])
+    shared_id = "duplicate-required-discussion"
+    _save_chapter_result(work_dir, manifest, jobs[0], interactions_by_section={
+        first_targets[0]["section"]: [_discussion(first_targets[0], shared_id)],
+        first_targets[1]["section"]: [_voting(first_targets[1], "chapter-0-voting")],
+    })
+    _save_chapter_result(work_dir, manifest, jobs[1], interactions_by_section={
+        second_target["section"]: [_discussion(second_target, shared_id)],
+    })
+    _save_chapter_result(work_dir, manifest, jobs[2], interactions_by_section={
+        third_target["section"]: [_discussion(third_target, "chapter-2-discussion")],
+    })
+
+    summary = aggregate_chapter_results(work_dir)
+
+    assert summary["status"] == "partial"
+    assert summary["chapters"][0]["status"] == "duplicate_interaction_id"
+    assert summary["chapters"][0]["sections"][0]["status"] == "duplicate_interaction_id"
+    quota_blocked = summary["chapters"][0]["sections"][1]
+    assert quota_blocked["status"] == "invalid_plan"
+    assert quota_blocked["interaction_ids"] == []
+    assert quota_blocked["reason"] == "chapter_discussion_not_confirmed_after_duplicate_interaction_id"
+    assert summary["chapters"][1]["sections"][0]["status"] == "duplicate_interaction_id"
+    plan = json.loads((work_dir / summary["plan_file"]).read_text(encoding="utf-8"))
+    assert [item["id"] for item in plan["interactions"]] == ["chapter-2-discussion"]
 
 
 def test_offline_prepare_and_aggregate_cli_actions_do_not_open_course_connections(tmp_path, monkeypatch, capsys):
