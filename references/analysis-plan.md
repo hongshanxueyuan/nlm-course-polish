@@ -28,7 +28,7 @@ Save UTF-8 JSON at the result path assigned to this chapter in `chapter-jobs.jso
       "vertical": "same sequential’s 在线训战 vertical locator",
       "type": "voting",
       "title": "【投一投】互动主题",
-      "question": "【投一投】根据实际经验选择最常见的困难（最多选择2项）",
+      "question": "本节介绍了识别关键困难的方法。结合实际情境，选择当前最需要优先处理的困难（最多选择2项）。",
       "answers": ["困难名称：具体场景说明。", "另一困难：具体场景说明。"],
       "min_selections": 1,
       "max_selections": 2,
@@ -44,8 +44,8 @@ Use the deterministic ID format `interaction:{chapter.locator}:{section.locator}
 
 Each result interaction must have nonempty `id`, `section`, `vertical`, `type`, `title`, and `basis`. `basis` states both the course evidence and the independent learning goal. Supported types and fields are:
 
-- `survey`: `title`, `prompt`, `questions`, and `answers`. Title and prompt use the same complete `【小调查】` title and explain the two scale extremes. `questions` contains specific research items; `answers` is `["1", "2", "3", "4", "5"]` or `["1", "3", "5"]` for all items.
-- `voting`: `question`, `answers`, `min_selections`, and `max_selections`. The question line starts with `【投一投】` and includes the prompt and single/multiple-selection limit. Each answer uses “option name: concrete scenario”.
+- `survey`: `title`, `prompt`, `questions`, and `answers`. `title` carries the complete `【小调查】` label and topic; `prompt` contains only the filling instruction and explanations of the two scale extremes. Do not repeat the title or label in `prompt`: Studio displays them together as `title：prompt`. `questions` contains specific research items; `answers` is `["1", "2", "3", "4", "5"]` or `["1", "3", "5"]` for all items.
+- `voting`: `question`, `answers`, `min_selections`, and `max_selections`. The `title` carries the `【投一投】` label; `question` omits that label and includes a concise learning-point lead-in, the task, and the single/multiple-selection limit. Each answer uses “option name: concrete scenario”.
 - `discussion`: `question`, with optional `discussion_category` and `discussion_target`. `title` starts with `【讨论广场】`. The question is a concise paragraph with a learning-point lead-in, task, and lightweight peer action.
 - `word_cloud`: `instructions` and integer `num_inputs` from 1 to 3. `title` starts with `【小调查】`; instructions include a short example and requested word count.
 - `debate`: `scenario`, `boundary`, `positive_title`, `positive_description`, `negative_title`, and `negative_description`. `title` starts with `【辩一辩】`.
