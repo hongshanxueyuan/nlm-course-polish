@@ -1,63 +1,65 @@
-# 教学分析与互动方案
+# Chapter result and plan schema
 
-子 agent 使用 `analysis-input.json` 中的实时教学内容、Studio 课程结构和既有互动，先完整执行[互动设计提示词](../prompts/course-design.txt)，再按本文件映射为可执行 JSON；本文件不替代提示词的教学原则和文案要求。习题及作业只作为结构定位，不读取、设计、统计或改写。
+This file is the authoritative pointer for the interaction objects in `chapter-result.json` and for the aggregate plan consumed by the existing writer. The chapter input, ownership rules, coverage states, and aggregation behavior are defined in `chapter-workflow.md`. The coursewide preanalysis schema and teaching principles are defined in `course-preanalysis.txt`; per-chapter design principles are defined in `chapter-interaction-design.txt`.
 
-## 设计报告
+Chapter agents write `chapter-result.json` only. They do not write `proposed-plan.json`, access Studio, or publish course changes. `aggregate` owns the coursewide plan and validates the collected interaction objects against the local source snapshot.
 
-保存 `design-report.md`，覆盖原提示词的课程诊断、逐章逐节互动设计、现有组件处理清单及数量与质量检查。对每节说明内容类型、重要程度及依据、建议互动的完整文案和位置、互动数量和互补关系。概述节不设互动或重点节只设一个时说明理由。
+## Chapter result envelope
 
-统计每章已有和拟新增的讨论，考虑目标 discussion 被替换后的数量：每个教学章应有一道讨论，保留的既有讨论计入，不以辩论或满意度调查代替。若已有受保护的讨论过多，或没有可写位置导致不足，列出实际数量、限制和建议，不宣称达标。同一节已有非讨论互动且没有目标 discussion 时，保留现状；仍在报告中给出适用的设计判断，不在可执行列表中新增该节互动。满意度调查单独统计，不计入业务互动数量。
-
-现有互动的改写、合并或删除建议与实际可执行操作分开标注。对照 Studio 结构检查各节教学内容是否缺失；内容、组件数据或顺序缺失时说明缺口，不补造，也不写入无法确认依据或位置的互动。
-
-## 可执行方案
-
-以 UTF-8 保存工作目录的 `proposed-plan.json`，不要覆盖续跑检查点 `plan.json`。`source_fingerprint` 从 `analysis-input.json` 原样复制，`course_analysis.sections` 覆盖 Studio 的全部 `sequential`；使用输入中的 locator，不根据标题或顺序猜测组件归属。
-
-`interactions` 只放本次可实际写入的题后互动：目标位置有 discussion 时替换最后一个，题后没有互动时补位；保留的既有互动和仅供参考的建议不放入列表。每个目标必须属于其所在节唯一的在线训战单元，并位于该节全部教学内容之后。位置不能核验或不满足时不写入该节，报告具体原因。
+Save UTF-8 JSON at the result path assigned to this chapter in `chapter-jobs.json`. Echo the course fingerprint and chapter input fingerprint without changing them. Include each sequential in the chapter packet exactly once, in packet order. Do not include any other chapter’s interactions.
 
 ```json
 {
-  "source_fingerprint": "从 analysis-input.json 原样复制",
-  "course_analysis": {
-    "facts": ["课程明确提供的事实"],
-    "inferences": ["根据内容作出的审慎推断"],
-    "sections": [
-      {
-        "section": "Studio sequential locator",
-        "goal": "本节目标",
-        "importance": "重点",
-        "basis": "课程内容与目标提供的判断依据"
-      }
-    ]
-  },
+  "chapter": "Studio chapter locator from chapter-input.json",
+  "source_fingerprint": "unchanged course fingerprint",
+  "input_fingerprint": "unchanged chapter input fingerprint",
+  "status": "complete",
+  "sections": [
+    {
+      "section": "Studio sequential locator",
+      "status": "designed",
+      "interaction_ids": ["stable coursewide interaction id"]
+    }
+  ],
   "interactions": [
     {
-      "id": "稳定的互动标识",
+      "id": "stable coursewide interaction id",
       "section": "Studio sequential locator",
-      "vertical": "Studio 在线训战 vertical locator",
+      "vertical": "same sequential’s 在线训战 vertical locator",
       "type": "voting",
       "title": "【投一投】互动主题",
       "question": "【投一投】根据实际经验选择最常见的困难（最多选择2项）",
-      "answers": ["A. 困难名称：具体场景说明。", "B. 困难名称：具体场景说明。"],
+      "answers": ["困难名称：具体场景说明。", "另一困难：具体场景说明。"],
       "min_selections": 1,
       "max_selections": 2,
-      "basis": "课程依据及该互动的独立目标"
+      "basis": "本章字幕依据及该互动的独立目标"
     }
   ]
 }
 ```
 
-`facts` 必须非空，`inferences` 可以为空。每节的 `goal`、`basis` 必须非空，`importance` 使用“重点”“普通”“概述”或“其他”。每个互动必须有稳定 `id`、`section`、`vertical`、`type`、`title` 和说明课程依据及独立目标的 `basis`。
+Every interaction ID must be nonempty and unique across the full course. `section` and `vertical` must be the exact locators from the chapter packet. The vertical must be that section’s confirmed online training unit. Each designed section references exactly one interaction ID, and the interaction list must contain exactly the referenced items. There is at most one interaction per generation target section.
 
-互动类型与字段：
+Use the deterministic ID format `interaction:{chapter.locator}:{section.locator}`, substituting the exact locators from this chapter packet. The format binds each ID to its owner even though chapter agents cannot inspect one another’s outputs.
 
-- `survey`：`title` 和 `prompt` 使用相同的完整【小调查】标题及两个极端分数说明；`questions` 为多个具体调研项，`answers` 为所有调研项共用的 `["1", "2", "3", "4", "5"]` 或 `["1", "3", "5"]`。
-- `voting`：`question` 同一行包含【投一投】、题干和单选或多选上限；`answers` 按原提示词的“选项名称：具体场景说明”编写，`min_selections`、`max_selections` 与文案一致。
-- `discussion`：`title` 使用【分享广场】加讨论主题，`question` 是任务与作答要求合成的简洁段落；可选 `discussion_category`、`discussion_target`。
-- `word_cloud`：`title` 使用【小调查】加聚焦问题，`instructions` 包含简短示例及提交词数，`num_inputs` 是 1–3 的整数。
-- `debate`：`title` 使用【辩一辩】加主题，填写 `scenario`、`boundary`、`positive_title`、`positive_description`、`negative_title`、`negative_description`；背景和双方论点遵循原提示词。
+Each result interaction must have nonempty `id`, `section`, `vertical`, `type`, `title`, and `basis`. `basis` states both the course evidence and the independent learning goal. Supported types and fields are:
 
-## 续跑
+- `survey`: `title`, `prompt`, `questions`, and `answers`. Title and prompt use the same complete `【小调查】` title and explain the two scale extremes. `questions` contains specific research items; `answers` is `["1", "2", "3", "4", "5"]` or `["1", "3", "5"]` for all items.
+- `voting`: `question`, `answers`, `min_selections`, and `max_selections`. The question line starts with `【投一投】` and includes the prompt and single/multiple-selection limit. Each answer uses “option name: concrete scenario”.
+- `discussion`: `question`, with optional `discussion_category` and `discussion_target`. `title` starts with `【讨论广场】`. The question is a concise paragraph with a learning-point lead-in, task, and lightweight peer action.
+- `word_cloud`: `instructions` and integer `num_inputs` from 1 to 3. `title` starts with `【小调查】`; instructions include a short example and requested word count.
+- `debate`: `scenario`, `boundary`, `positive_title`, `positive_description`, `negative_title`, and `negative_description`. `title` starts with `【辩一辩】`.
 
-重跑前读取工作目录中的 `plan.json`，沿用互动标识和方案，再用当前 Studio 状态与 `actions.json` 对账。不要仅凭同名判定组件属于本次运行。旧版方案的快照可能因采集范围调整而不再匹配；重新分析时核对并保留已有操作的标识和内容。课程教学内容变化或已完成互动被其他人修改时，保留现状并报告异常。
+Exact component wording, audience adaptation, source restrictions, interaction quotas, and chapter result states are specified in `chapter-interaction-design.txt` and `chapter-workflow.md`. Do not turn an interaction into a knowledge quiz or add an interaction for a non-target section.
+
+## Aggregate plan
+
+After validating all chapter results, `aggregate` writes `proposed-plan.json` when at least one interaction passes local validation. The plan keeps the original `source_fingerprint`, includes all Studio sections, and contains only accepted interactions. It also records coordinator ownership, aggregate status, and per-section outcomes for review.
+
+The aggregate plan also carries `caption_fingerprint`, a digest of each live `imagesgallery` block’s vertical locator, original list index, and unmodified caption text. Local `validate` and `run --plan` verify this digest against the current runtime source, so reordering caption pages invalidates a newly generated plan even though the legacy `source_fingerprint` remains unchanged. Plans from the previous schema that do not carry this field remain compatible.
+
+The plan’s `course_analysis` is derived from `preanalysis.json`: it carries `facts`, `inferences`, audience and chapter context, plus all sequential records with their original locator, goal, basis, and `kind`. Preserve an explicit supported `importance` value. Only when `importance` is absent, derive the legacy value from `kind`: `body` → `普通`, `overview` → `概述`, `unknown` → `其他`. Preserve `kind` in the section record.
+
+`section_statuses` records the chapter and section locators, result status, interaction IDs, and reasons. Do not interpret missing, stale, failed, invalid, duplicate-ID, unclassified, or source-unavailable results as no demand. A valid interaction from a partial chapter can remain in a partial course plan. If no interaction validates, no `proposed-plan.json` is written; inspect `aggregation.json` and `design-report.md` for the reason.
+
+Do not manually combine chapter outputs. Rerun `aggregate` after correcting a chapter artifact, then run the local `validate` command against `proposed-plan.json`. `validate` reads the local snapshot and plan only. The existing `run --plan` entry performs platform writes; interaction-writing behavior is unchanged, and plans without the optional caption digest remain compatible. Before any requested update, use `validate`, then use `run --plan` and verify Studio state as described in `SKILL.md` and `collect-mcp.md`.
