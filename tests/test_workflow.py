@@ -50,6 +50,7 @@ class FakeStudio:
         self.published = {}
         self.created = []
         self.deleted = []
+        self.deleted_categories = []
 
     def get_course_structure(self, course_id):
         assert course_id == COURSE
@@ -93,16 +94,20 @@ class FakeStudio:
         self.created.append(locator)
         return locator
 
-    def delete_discussion(self, parent, locator):
+    def delete_component(self, parent, locator, category):
         unit = self.find(parent)
         discussion = self.find(locator)
         assert unit is not None and discussion is not None
-        assert discussion["category"] == "discussion"
+        assert discussion["category"] == category
         assert any(child["id"] == locator for child in unit["child_info"]["children"])
         unit["child_info"]["children"] = [child for child in unit["child_info"]["children"]
                                             if child["id"] != locator]
         self.blocks.pop(locator, None)
         self.deleted.append(locator)
+        self.deleted_categories.append(category)
+
+    def delete_discussion(self, parent, locator):
+        self.delete_component(parent, locator, "discussion")
 
     def configure_poll(self, parent, locator, fields):
         self.blocks[locator]["metadata"] = copy.deepcopy(fields)

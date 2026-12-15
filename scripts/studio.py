@@ -256,10 +256,16 @@ class StudioClient:
         self._locator(locator, category)
         return locator
 
-    def delete_discussion(self, parent: str, locator: str) -> None:
+    def delete_component(self, parent: str, locator: str, category: str) -> None:
         self._locator(parent, "vertical")
-        path = self._locator(locator, "discussion")
+        if category not in {"poll", "survey", "discussion", "word_cloud", "debate", "course_satisfaction"}:
+            raise WorkflowError("invalid_locator", "只能删除已确认的题后互动组件。")
+        path = self._locator(locator, category)
         self._request("DELETE", "/xblock/" + path, parent=parent)
+
+    def delete_discussion(self, parent: str, locator: str) -> None:
+        """Compatibility wrapper for callers using the legacy discussion-only API."""
+        self.delete_component(parent, locator, "discussion")
 
     def _submit_json_handler(self, parent: str, locator: str, category: str,
                              handler: str, fields: dict[str, Any]) -> None:

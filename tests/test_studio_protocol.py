@@ -7,7 +7,7 @@ from scripts.course_polish import course_identity, run_course
 from scripts.studio import StudioClient
 from tests.test_workflow import (
     COURSE, DISCUSSION, LESSON, POST_QUIZ_DISCUSSION, PROBLEM, SECTION, SUMMARY, TRAINING,
-    URL, UNIT, FakeMCP, FakeStudio, analysis_plan,
+    URL, UNIT, FakeMCP, FakeStudio, analysis_plan, loc, node,
 )
 
 
@@ -82,7 +82,8 @@ class StudioTransport:
             self.delete_requests.append(rest)
             referer = kwargs.get("headers", {}).get("Referer", "")
             parent = unquote(referer.rsplit("/", 1)[-1])
-            self.studio.delete_discussion(parent, rest)
+            category = rest.split("+type@", 1)[1].split("+block@", 1)[0]
+            self.studio.delete_component(parent, rest, category)
             return Response({"id": rest})
         if rest.endswith("/handler/studio_submit"):
             locator = rest.removesuffix("/handler/studio_submit")
@@ -197,6 +198,25 @@ def test_delete_write_requires_readback_and_recovery_does_not_repeat_delete(tmp_
     assert len(course.created) == 1
     assert transport.delete_requests == [POST_QUIZ_DISCUSSION]
     assert transport.publish_requests == [SECTION, TRAINING]
+
+
+def test_studio_client_deletes_a_non_discussion_interaction_by_confirmed_category():
+    course = FakeStudio()
+    poll = loc("poll", "existing_poll")
+    course.find(TRAINING)["child_info"]["children"].append(node(poll, "Existing poll"))
+    course.blocks[poll] = {"id": poll, "metadata": {"display_name": "Existing poll"}}
+    transport = StudioTransport(course)
+    studio = StudioClient(course_identity(URL), environ={"FIRA_SAAS_OP_COOKIE": "sessionid=test; csrftoken=csrf"},
+                          session_factory=lambda: transport)
+
+    studio.delete_component(TRAINING, poll, "poll")
+
+    assert transport.delete_requests == [poll]
+    assert course.deleted == [poll]
+    assert course.deleted_categories == ["poll"]
+    delete = next(request for request in transport.requests if request["method"] == "DELETE")
+    assert delete["path"] == f"/xblock/{poll}"
+    assert delete["headers"]["Referer"].endswith(f"/container/{TRAINING}")
 
 
 def test_course_entry_reports_permission_failure_without_exposing_credentials(tmp_path):

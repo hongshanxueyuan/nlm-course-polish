@@ -115,7 +115,7 @@ def test_survey_with_missing_saved_prompt_is_reported_failed(tmp_path):
 
     assert result["status"] == "partial"
     assert result["components"][0]["status"] == "failed"
-    assert studio.published[TRAINING]["published"]
+    assert studio.published == {}
     assert len(studio.created) == 1
 
 
@@ -738,7 +738,7 @@ def test_changed_section_is_published_but_unconfirmed_if_outline_stays_incomplet
     assert studio.published[SECTION]["published"] and studio.published[TRAINING]["published"]
 
 
-def test_still_failing_component_is_reported_and_its_unit_is_published(tmp_path):
+def test_still_failing_component_is_reported_without_publishing_its_unit(tmp_path):
     class PersistentlyFailing(TwoUnitsStudio):
         def configure_poll(self, parent, locator, fields):
             if parent == TRAINING:
@@ -750,7 +750,7 @@ def test_still_failing_component_is_reported_and_its_unit_is_published(tmp_path)
 
     assert result["status"] == "partial"
     assert [component["status"] for component in result["components"]] == ["failed", "complete"]
-    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
+    assert TRAINING not in studio.published and studio.published[TRAINING_2]["published"]
     assert len(studio.created) == 2
 
 
@@ -904,11 +904,12 @@ def test_unreadable_component_does_not_block_other_units_or_publication(tmp_path
     assert result["status"] == "partial"
     assert [component["status"] for component in result["components"]] == ["unconfirmed", "complete"]
     assert len(studio.created) == 2
-    assert studio.published[TRAINING]["published"] and studio.published[TRAINING_2]["published"]
+    assert TRAINING not in studio.published and studio.published[TRAINING_2]["published"]
     rerun = run_course(URL, mcp=TwoUnitsMCP(), studio=studio, analyze=lambda _: saved_plan, work_root=tmp_path)
     assert rerun["status"] == "partial"
     assert [component["status"] for component in rerun["components"]] == ["unconfirmed", "complete"]
     assert len(studio.created) == 2
+    assert TRAINING not in studio.published and studio.published[TRAINING_2]["published"]
 
 
 def test_course_saves_word_cloud_instructions_and_input_count(tmp_path):
