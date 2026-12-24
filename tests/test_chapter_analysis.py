@@ -5,7 +5,7 @@ from pathlib import Path
 
 from scripts import nlm_course_polish
 from scripts.chapter_analysis import aggregate_chapter_results, prepare_chapter_inputs
-from scripts.course_polish import _gallery_caption_fingerprint, run_course
+from scripts.course_polish import _gallery_caption_fingerprint, _interaction_spec, course_identity, run_course
 from tests.test_workflow import (
     CHAPTER,
     ROOT as ROOT_ID,
@@ -487,6 +487,64 @@ def test_aggregate_keeps_a_partial_plan_for_valid_chapters_and_excludes_stale_ou
     assert stale_only_summary["status"] == "partial"
     assert stale_only_summary["plan_file"] is None
     assert not (work_dir / "proposed-plan.json").exists()
+
+
+def test_current_interaction_formats_survive_sequential_design_and_local_validation(tmp_path):
+    specs = [{
+        "name": "正文课程",
+        "sections": [
+            {"name": f"第 {number} 节", "kind": "body", "teaching": True, "training": True,
+             "gallery": [f"第 {number} 节字幕"]}
+            for number in range(1, 6)
+        ],
+    }]
+    snapshot, preanalysis = _make_snapshot(specs)
+    identity = course_identity(URL)
+    snapshot["identity"] = identity
+    (tmp_path / "analysis-input.json").write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "preanalysis.json").write_text(json.dumps(preanalysis, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "course-diagnostic.md").write_text("课程诊断", encoding="utf-8")
+    prepare_chapter_inputs(tmp_path)
+    manifest = json.loads((tmp_path / "chapter-jobs.json").read_text(encoding="utf-8"))
+    job = manifest["chapters"][0]
+    chapter = json.loads((tmp_path / job["input_file"]).read_text(encoding="utf-8"))
+    variants = [
+        {"type": "survey", "title": "【小调查】需求变化时，你通常怎样确认？",
+         "prompt": "请评分：1 分代表很少，5 分代表总是。", "questions": ["确认需求变化的原因", "确认交付时间"],
+         "answers": ["1", "2", "3", "4", "5"]},
+        {"type": "voting", "title": "【投一投】", "question": "需求变化时，你会先确认什么？（单选）",
+         "answers": ["变化原因", "交付时间"], "min_selections": 1, "max_selections": 1},
+        {"type": "discussion", "title": "【讨论广场】", "question": "需求突然变化时，你会先问哪一个问题？"},
+        {"type": "word_cloud", "title": "【小调查】",
+         "instructions": "需求变化时，最常见的阻碍是什么？例如：时间、信息。请写 1 个词。", "num_inputs": 1},
+        {"type": "debate", "title": "【辩一辩】", "scenario": "需求临时发生变化，团队如何安排？",
+         "boundary": "在已确认的约束内讨论。", "positive_title": "先回应",
+         "positive_description": "尽快沟通并给出反馈。", "negative_title": "先评估",
+         "negative_description": "先确认变化的影响。"},
+    ]
+    interactions_by_section = {}
+    for section, fields in zip(chapter["sections"], variants, strict=True):
+        interaction = {
+            "id": f"interaction:{job['chapter']}:{section['section']}",
+            "section": section["section"],
+            "vertical": section["training_unit"],
+            "basis": "本节字幕中的需求变化场景。",
+            **fields,
+        }
+        interactions_by_section[section["section"]] = [interaction]
+    _save_chapter_result(tmp_path, manifest, job, interactions_by_section=interactions_by_section)
+
+    summary = aggregate_chapter_results(tmp_path)
+    assert summary["status"] == "complete"
+    plan = json.loads((tmp_path / summary["plan_file"]).read_text(encoding="utf-8"))
+    interactions = nlm_course_polish._validate_local_plan(tmp_path, identity, plan)
+    assert [item["type"] for item in interactions] == [item["type"] for item in variants]
+    fields = {item["type"]: _interaction_spec(item)[1] for item in interactions}
+    assert fields["survey"]["display_name"] == f'{variants[0]["title"]}：{variants[0]["prompt"]}'
+    assert fields["voting"]["display_name"] == "【投一投】"
+    assert fields["discussion"]["values"]["display_name"] == f'【讨论广场】：{variants[2]["question"]}'
+    assert fields["word_cloud"]["display_name"] == "【小调查】"
+    assert fields["debate"]["display_name"] == "【辩一辩】"
 
 
 def test_read_only_collection_reports_empty_gallery_captions_without_html_fallback(tmp_path):

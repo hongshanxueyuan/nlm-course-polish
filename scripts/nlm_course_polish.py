@@ -42,7 +42,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("action", choices=("locate", "run", "validate", "prepare-chapters", "aggregate"))
     parser.add_argument("course_url")
     parser.add_argument("--work-root", type=Path, default=Path.cwd())
-    parser.add_argument("--plan", type=Path, help="由子 agent 根据 analysis-input.json 生成的方案")
+    parser.add_argument("--plan", type=Path, help="根据课程内容生成并校验的互动方案")
     return parser.parse_args()
 
 
