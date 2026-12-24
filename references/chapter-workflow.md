@@ -1,10 +1,10 @@
 # 章节包与聚合约定
 
-本文件是章节输入、逐章输出、覆盖状态和聚合规则的权威说明。`scripts/chapter_analysis.py` 会执行结构筛选并校验同一套约定。提示词文件负责教学分析和互动文案；`SKILL.md` 第 7 步负责题后替换及平台写入检查点。
+本文件规定章节输入、逐章输出、覆盖状态和聚合规则。[内容要求](generation.md)负责教学分析和互动文案；[工作流](workflow.md#更新与发布)说明题后替换及平台写入。
 
 ## 结构筛选
 
-脚本按 Studio 的有序树 `course → chapter → sequential → vertical` 遍历课程。只有同一个 `sequential` 直接包含名为 `赋能内容` 和 `在线训战` 的 vertical 子单元时，该小节才算结构配对；比较名称前会去除首尾空格。不同小节中的单元不会互相配对。特殊章节名称及其规范化形式由 `scripts/chapter_analysis.py` 中的 `SPECIAL_CHAPTER_NAMES` 和 `_is_special_chapter()` 维护；提示词不负责选择目标章节。
+脚本按 Studio 的有序树 `course → chapter → sequential → vertical` 遍历课程。只有同一个 `sequential` 直接包含名为 `赋能内容` 和 `在线训战` 的 vertical 子单元时，该小节才算结构配对；比较名称前会去除首尾空格。不同小节中的单元不会互相配对。特殊章节名称及其规范化形式由 `scripts/chapter_analysis.py` 中的 `SPECIAL_CHAPTER_NAMES` 和 `_is_special_chapter()` 维护。
 
 课程预分析为小节标注 `kind`：`body`、`overview` 或 `unknown`。只有 `body` 小节同时满足结构配对，且两种单元各自唯一明确，才可成为互动生成目标。小节标记为 overview 时，即使存在这两个单元也按正常跳过处理；若标记为 unknown 且结构配对成立，则保留为未解决状态。
 
@@ -31,7 +31,7 @@
 
 ## 章节结果
 
-每个章节智能体分别写入自己的 `chapter-report.md` 和 `chapter-result.json`。结果原样回显所属章节定位符、未变化的课程来源指纹和章节包的 `input_fingerprint`。协调方移除结果中回显的指纹字段后重新计算摘要，并确认其与章节包和清单条目一致。结果必须按章节包顺序恰好覆盖每个小节一次，且只包含本章互动。
+每章分别写入自己的 `chapter-report.md` 和 `chapter-result.json`。结果原样回显所属章节定位符、未变化的课程来源指纹和章节包的 `input_fingerprint`；汇总时核对章节包及其指纹与清单和当前快照一致。结果必须按章节包顺序恰好覆盖每个小节一次，且只包含本章互动。
 
 结果 JSON 结构如下：
 
@@ -74,4 +74,4 @@
 
 聚合完成后运行 `validate`。该命令在不访问 Studio 的情况下，检查本地快照、方案、聚合摘要、完整小节状态覆盖以及来源缺口。如果 `analysis-input.json` 含 `source_gaps`，方案必须标记为 `partial`、覆盖 Studio 全部小节，并且受影响小节不得带有互动 ID。此类小节必须使用以下安全状态之一：`skipped`、`failed`、`classification_unavailable`、`ambiguous_enabling_unit`、`ambiguous_training_unit`、`gallery_missing`、`gallery_caption_empty_or_unreadable`、`result_unavailable`、`invalid_plan` 或 `duplicate_interaction_id`。若来源缺口位于普通非目标小节，也可使用 `overview`、`no_structural_pair`、`excluded_special_chapter` 或 `not_target`。缺口未被记录、缺口小节仍有可执行互动，或方案缺少所需聚合状态时，本地校验会在访问 Studio 前失败。
 
-用户要求更新平台时，只有 `validate` 返回 `valid` 后才运行 `run --plan`。该入口连接 Studio 前会再次执行本地预检，随后核对实时课程和字幕来源。平台写入及回读按顺序执行。只有确认替换互动内容和最终组件顺序后才发布目标；失败或未确认的小节不发布，其他独立小节继续处理。写入与回读细节见 `SKILL.md` 第 7 步和 `collect-mcp.md`。
+用户要求更新平台时，只有 `validate` 返回 `valid` 后才运行 `run --plan`。该入口连接 Studio 前会再次执行本地预检，随后核对实时课程和字幕来源。平台写入及回读按顺序执行。只有确认替换互动内容和最终组件顺序后才发布目标；失败或未确认的小节不发布，其他独立小节继续处理。写入与回读细节见[工作流](workflow.md#更新与发布)和[课程来源采集](collect-mcp.md)。
